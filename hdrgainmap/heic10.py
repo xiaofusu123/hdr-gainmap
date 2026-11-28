@@ -1,9 +1,4 @@
-"""HDR HEIC：HEVC Main10/Main12 + BT.2020 + PQ/HLG。
-
-10bit 兼容性最好；Main12 在 Windows 自带解码器上会报 0xC00D3E8C。
-颜色写全 nclx(9,16/18,9)：matrix 落成 6(BT.601) 会偏色。
-HEIF 无 DPI 字段，只能借 EXIF 282/283/296。
-"""
+"""HDR HEIC：HEVC Main10/12 + BT.2020 + PQ/HLG。"""
 from __future__ import annotations
 
 import io

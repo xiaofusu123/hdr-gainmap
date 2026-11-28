@@ -1,12 +1,4 @@
-"""Ultra HDR JPEG 封装与解析（MPF + XMP hdrgm 1.0 + ISO 21496-1）。
-
-写盘顺序：SOI、APP0 JFIF、APP1 Exif、APP2 ISO（主图 4 字节存根）、APP2 MPF、
-APP1 XMP（主图）、主图数据；随后是增益图的 SOI、APP1 XMP、APP2 ISO（141 字节）、
-增益图数据。
-
-三条硬约束：主条目 attr==0x00030000 且 offset 0；增益图 offset 相对 MPF TIFF 头；
-主图长度与增益图偏移迭代到不动点。XMP 单通道回退，ISO 承载三通道。
-"""
+"""Ultra HDR JPEG 封装：MPF + XMP hdrgm + ISO 21496-1。"""
 from __future__ import annotations
 
 import struct
@@ -24,7 +16,7 @@ CONTAINER_NS = "http://ns.google.com/photos/1.0/container/"
 ITEM_NS = "http://ns.google.com/photos/1.0/container/item/"
 
 DEFAULT_OFFSET = 1.0 / 64.0
-SOFTWARE = "hdr-gainmap 0.3.3"
+SOFTWARE = "hdr-gainmap 0.4.0"
 
 # MPF 段总长：marker(2)+length(2)+签名(4)+TIFF(4 字节序 + 4 IFD 偏移 + 42 IFD + 32 条目) = 90
 _MPF_SEG_LEN = 90
@@ -149,10 +141,7 @@ def _hdrgm_elements(g: str, off: str) -> str:
 
 
 def _frac(v: float, denom: int = 100_000_000) -> bytes:
-    """有符号分数（s32 分子 + u32 分母，大端）；ISO 元数据里的 N/D 对。
-
-    必须大端：小端会让 0.89387586 被读成 75 左右，高光发黑。
-    """
+    """大端 s32/u32 分数；小端会破坏高光。"""
     return struct.pack(">iI", int(round(float(v) * denom)), denom)
 
 

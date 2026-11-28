@@ -1,7 +1,4 @@
-"""命令行入口：python -m hdrgainmap <源图...> [-o 输出目录] [选项]。
-
-不设档位：增益参数按每张图自动计算；支持一次处理多张图。
-"""
+"""命令行入口：python -m hdrgainmap <源图...> [-o 输出目录]。"""
 from __future__ import annotations
 
 import argparse
@@ -34,6 +31,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("-q", "--quality", type=int, default=QUALITY, choices=range(50, 101),
                    metavar="50-100", help=f"有损编码质量（默认 {QUALITY}）")
     p.add_argument("--dpi", type=float, default=None, help="输出 DPI（默认沿用源图）")
+    p.add_argument("--peak-nits", type=float, default=None, metavar="N",
+                   help="HDR 峰值亮度上限（默认按画面自动；给定则固定为 100–10000 nits）")
     p.add_argument("--alpha-bg", default="black", choices=["black", "white"],
                    help="透明图合成底色（默认 black）")
     p.add_argument("--validate", action="store_true",
@@ -43,7 +42,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("-j", "--jobs", type=int, default=4, metavar="N",
                    help="并行编码的格式数 / 各编码器线程数（默认 4）")
     p.add_argument("--gpu", default="auto", choices=["auto", "on", "off"],
-                   help="GPU 加速（WebGPU：光场模糊与逐像素编码；无可用显卡时回退 CPU）")
+                   help="GPU 加速（WebGPU：q 组装与 PQ 编码；无可用显卡时回退 CPU）")
     p.add_argument("--quiet", action="store_true", help="不打印进度")
     p.add_argument("--json", action="store_true", help="以 JSON 输出结果")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -55,6 +54,7 @@ def _run_one(args, src: str, alpha_bg: tuple[int, int, int], log) -> dict:
     formats = tuple(s.strip().lower() for s in args.formats.split(",") if s.strip())
     res = build(src, args.outdir, formats=formats, quality=args.quality,
                 dpi=args.dpi, debug=args.debug, alpha_bg=alpha_bg,
+                peak_nits=args.peak_nits,
                 use_gpu=args.gpu != "off", jobs=max(1, args.jobs), log=log)
     if args.validate:
         from concurrent.futures import ThreadPoolExecutor
@@ -74,13 +74,15 @@ def _run_one(args, src: str, alpha_bg: tuple[int, int, int], log) -> dict:
 def _print_human(res: dict, args, reports: dict) -> None:
     s = res["stats"]
     print(f"源图   : {res['src']}")
-    print(f"参数   : gmax={res['gmax']:.2f} EV（按光场自适应）  dpi={res['dpi']:g}"
-          f"  {res['transfer']}  质量 {args.quality}")
+    target = float(res.get("peak_nits_target", 0.0))
+    auto = "自动" if args.peak_nits is None else f"{target:.0f}"
+    print(f"参数   : gmax={res['gmax']:.2f} EV  峰值上限 {auto} nits"
+          f"  dpi={res['dpi']:g}  {res['transfer']}  质量 {args.quality}")
     print(f"增益   : 均值 {s['gain_mean']:.2f}×  最大 {s['gain_max']:.2f}×  "
           f"不动 {s['untouched_pct']:.1f}%  >2× {s['gt2x_pct']:.1f}%")
-    print(f"峰值   : {s['peak_nits']:.0f} nits（SDR 白 203 nits）")
+    print(f"峰值   : {s['peak_nits']:.0f} nits（上限 {target:.0f}，SDR 白 203 nits）")
     if res.get("gpu"):
-        field = "光场+编码" if res.get("field") == "gpu" else "仅逐像素"
+        field = "q 组装+编码" if res.get("field") == "gpu" else "仅逐像素"
         print(f"加速   : GPU {res['gpu']['adapter']}（{field}）  "
               f"并行 {res.get('workers', 1)} 路")
     for k, v in res["files"].items():

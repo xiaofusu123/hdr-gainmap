@@ -1,8 +1,7 @@
-"""增益图：光场 → 发光权重 emis → 每通道增益。
+"""增益图：平滑光场 → q → 分通道增益。
 
-判据：lit（受光）、spark（细碎高光）、irr（辐照度）、ao（遮蔽）、
-white（绝对白）、area（大面积平亮惩罚）；阈值取亮度分位数（Chapiro 2023）。
-``channel_weights()`` 从光色给 R/G/B 权重，按 BT.709 亮度归一。
+q 由受光/辐照/高光/白色/环境光平滑相加；平坦无光场景 q=0。
+gain = 2^(gmax·q)，gmax 由自动峰值或显式 peak_nits 决定。
 """
 from __future__ import annotations
 
@@ -17,25 +16,34 @@ from .color import linear_to_srgb, srgb_to_linear
 # 4× 放大的插画常常上亿像素，Pillow 会当成"解压炸弹"报警；这里是我们自己的输入，直接放开
 Image.MAX_IMAGE_PIXELS = None
 
-PEAK_SCALE = 0.70   # 峰值收敛：gmax 只取 2.2 EV 的 70%，避免最亮处过冲
-GMAX_CAP = 1.45      # 提升上限（EV）：实测超过 ~1.6 EV 时手机端高光会出现黑斑
+PEAK_SCALE = 0.70   # 兼容旧调用；0.4 起不用它算 gmax
+GMAX_CAP = 1.45      # 兼容旧调用
 
 _JPEG_SUFFIXES = {".jpg", ".jpeg", ".jpe", ".jfif"}
 
-# 判据的固定部分：受光阈值（illum 分位）与强度 gmax 由 adapt_params()/emissive() 按图计算
+# 判据的固定部分：阈值与权重由 adapt_params() 按目标峰值/光场覆盖算
 BASE_CFG: dict = {
-    "pr": 25,        # 局部突起判据的半径（像素）
-    "p0": 1.45,      # peak 的起始权重
-    "p1": 2.90,      # peak 的饱和点（局部亮 2.9× 视为纯光）
-    "halo": 0.16,    # 泛光占比
-    "hr": 3,         # 泛光半径（像素）
-    "gmax": 2.2,     # 最大提升档数（EV）
-    "lift": 1.0,     # 整体抬升（线性倍数）：默认不抬；需要时由调用方覆盖
-    # 大面积平亮区惩罚：area 越大、spark 越弱，惩罚越强，避免白墙/天空整片发亮
-    "area_pen": 0.55,
+    "pr": 25,          # 峰值检测半径（全分辨率像素）
+    "p0": 1.45,        # 镜面/高光阈值：峰值比
+    "p1": 2.90,        # 峰值比饱和
+    "halo": 0.16,      # 大半径泛光混合
+    "hr": 3,
+    "gmax": 2.300,     # log2(1000/203)
+    "lift": 1.0,
+    "area_pen": 0.55,  # 大面积亮区的抑制
     "area_lo": 0.35,
     "area_hi": 0.85,
+    "base_lit": 0.78,
+    "base_spark": 0.45,
+    "base_irr": 0.45,
+    "base_amb": 0.10,
+    "i0": 0.35,
+    "i1": 0.85,
     "base_white": 0.18,
+    "base_bounce": 0.10,   # 大半径漫反射扩散
+    "base_glow": 0.30,     # 多尺度高光泛光（衍射）
+    "peak_nits": 1000.0,
+    "sdr_white": 203.0,
 }
 
 
@@ -55,11 +63,7 @@ def _dpi_of(im: Image.Image) -> float:
 def prepare_image(path: str | Path, *, alpha_bg: tuple[int, int, int] = (0, 0, 0),
                   auto_orient: bool = True, convert_icc: bool = True
                   ) -> tuple[np.ndarray, Image.Image, dict]:
-    """读图 → (sRGB float32 数组, 处理后图像, 元信息)。
-
-    顺序：EXIF 转正 → alpha 合成 → ICC 转 sRGB。``reusable_source`` 为真才允许
-    复用源 JPEG 字节（像素未被改动）。
-    """
+    """读图并转 sRGB；返回 (数组, 图像, 元信息)。"""
     src = Path(path)
     im = Image.open(path)
     dpi = _dpi_of(im)
@@ -165,64 +169,83 @@ def luma(rgb: np.ndarray) -> np.ndarray:
 
 
 def adapt_params(rgb: np.ndarray, y: np.ndarray | None = None,
-                 scene=None) -> dict:
-    """按这张图自己的亮度分布算判据参数（兼容入口）。
-
-    实际计算在 light.adapt()：与光场共用一份场景统计。这里保留旧签名，内部转调。
-    """
+                 scene=None, *, peak_nits: float | None = None) -> dict:
+    """兼容入口，转调 ``light.adapt()``。"""
     from .light import adapt, analyze
     if y is None:
         y = luma(rgb)
     if scene is None:
         scene = analyze(rgb, y)
-    return adapt(y, scene)
+    return adapt(y, scene, peak_nits=peak_nits)
 
 
 def emissive(rgb: np.ndarray, cfg: dict,
              y: np.ndarray | None = None, scene=None) -> tuple[np.ndarray, np.ndarray]:
-    """返回 (亮度 Y, 发光权重 emis)，均在 [0,1]。
-
-    五层判据：受光区域（导引滤波保边）、细碎高光、光场辐照度、大面积平亮惩罚、
-    绝对白。主要用大尺度平滑量，避免"同样亮的两块地方一块亮一块不亮"。
-    """
+    """返回 (Y, emis)；五项低频判据相加，不用法线/硬阴影。"""
     from .light import analyze, guided_filter
 
     if y is None:
         y = luma(rgb)
     if scene is None:
         scene = analyze(rgb, y)
-    h, w = y.shape
-    r_illum = max(8, min(h, w) // 25)
-    # 以亮度为引导保边平滑（纯高斯会糊掉光斑边缘）
-    illum = guided_filter(y, _gauss(y, r_illum), max(1, r_illum // 2), eps=1e-3)
-    # 阈值区间要够宽，否则渐变处出现等值线圈
-    lo, hi = (float(np.percentile(illum, q)) for q in (38, 99))
-    lit = _smoothstep(lo, max(hi, lo + 1e-3), illum)          # 被照到的整片区域
-    peak = y / (_gauss(y, cfg["pr"]) + 1e-3)
-    spark = _smoothstep(cfg["p0"], cfg["p1"], peak)           # 细碎高光
 
-    # 面积惩罚：低频面积大 = 白墙/天空；spark 强的点光源只罚 30%
+    h, w = y.shape
+
+    # 1) 受光：导向滤波后的照度，避免把线稿/纹理当光源
+    r_illum = max(8, min(h, w) // 25)
+    illum = guided_filter(y, _gauss(y, r_illum), max(1, r_illum // 2), eps=1e-3)
+    lo, hi = np.percentile(illum, (38, 99))
+    span = float(hi - lo)
+    # 平坦画面没有"受光 vs 未受光"的对比，不能拿 1e-3 的窄窗去放大浮点噪声
+    lit = (_smoothstep(float(lo), float(hi), illum) if span > 0.015
+           else np.zeros_like(y))
+
+    # 2) 高光：局部峰值比，只认真正亮于周围的点
+    peak = y / (_gauss(y, int(cfg["pr"])) + 1e-3)
+    spark = _smoothstep(cfg["p0"], cfg["p1"], peak)
+
+    # 3) 大面积亮区抑制：整片白墙不因"亮"就整体抬
     r_area = max(8, min(h, w) // 8)
     area = _gauss(lit, r_area)
-    penalty = (cfg["area_pen"] * _smoothstep(cfg["area_lo"], cfg["area_hi"], area)
-               * (1.0 - 0.7 * spark))
-    lit = lit * (1.0 - penalty)
+    penalty = cfg["area_pen"] * _smoothstep(cfg["area_lo"], cfg["area_hi"], area) \
+        * (1.0 - 0.7 * spark)
+    lit *= 1.0 - penalty
 
-    # 光传播：定向光束 + 扩散 + 空间透视
-    irr = _smoothstep(cfg["i0"], cfg["i1"], scene.irradiance)
+    # 4) 辐照度：光场里的直接光 + 光束，平滑门限
+    irr = _smoothstep(cfg["i0"], cfg["i1"], np.clip(scene.irradiance, 0.0, 1.0))
 
-    # 环境光：凹缝处更少（AO 来自光场模块）
+    # 5) 环境光：只在大面积受光时补一点，避免暗部被抬成灰；
+    #    没有光源时整幅图必须保持 q=0，不能靠大气光凭空抬底
     r_big = max(12, min(h, w) // 20)
     far = _gauss(y, r_big)
     env = _smoothstep(0.02, 0.45, far) * np.clip(scene.ao, 0.45, 1.0)
-    amb = cfg["base_amb"] * env
+    has_light = float(np.max(scene.irradiance)) > 1e-6
+    amb = cfg["base_amb"] * env if has_light else np.zeros_like(y)
 
-    # 纯白高光补绝对判据，填掉亮斑中心不触发相对峰值判据的空档
+    # 6) 白色高光：高亮且不是大面积死白
     white = _smoothstep(0.92, 1.0, y) * (1.0 - penalty)
+
     emis = (cfg["base_lit"] * lit + cfg["base_irr"] * irr
             + cfg["base_spark"] * spark + cfg["base_white"] * white + amb)
-    emis = cfg["halo"] * _gauss(emis, cfg["hr"]) + (1.0 - cfg["halo"]) * emis
+
+    # 7) 扩散：大半径漫反射把明暗过渡拉开，多尺度泛光给强光一点衍射晕
+    r_soft = max(6, min(h, w) // 36)
+    soft = _gauss(0.55 * lit + 0.45 * irr, r_soft)
+    r_glow = max(4, min(h, w) // 60)
+    glow = (0.55 * _gauss(spark, r_glow)
+            + 0.30 * _gauss(spark, r_glow * 3)
+            + 0.15 * _gauss(spark, min(r_glow * 8, max(1, min(h, w) // 4))))
+    emis = emis + cfg["base_bounce"] * soft + cfg["base_glow"] * glow
+
+    emis = cfg["halo"] * _gauss(emis, int(cfg["hr"])) + (1.0 - cfg["halo"]) * emis
     return y, np.clip(emis, 0.0, 1.0).astype(np.float32)
+
+
+def spark_field(y: np.ndarray, pr: int = 25, p0: float = 1.45,
+                p1: float = 2.90) -> np.ndarray:
+    """局部峰值比 → 星光/涟漪/星芒等"该突出"的硬高光 [0,1]。"""
+    peak = y / (_gauss(y, int(pr)) + 1e-3)
+    return _smoothstep(float(p0), float(p1), peak).astype(np.float32)
 
 
 def channel_weights(rgb: np.ndarray, y: np.ndarray | None = None,
@@ -239,17 +262,43 @@ def channel_weights(rgb: np.ndarray, y: np.ndarray | None = None,
     return (w / max(lum, 1e-6)).astype(np.float32)
 
 
-def finalize(emis: np.ndarray) -> np.ndarray:
-    """指数饱和到 (0,1)，避免硬截断在亮部造出平台与等值线光圈。"""
-    p = float(np.percentile(emis, 99.9)) or 1.0
-    em = 1.0 - np.exp(-emis / max(p, 1e-6) * 1.6)
-    return _gauss(em, 2)
+def finalize(emis: np.ndarray, *, mask: np.ndarray | None = None,
+             spark: np.ndarray | None = None, rays: np.ndarray | None = None,
+             floor: float = 0.0, base_scale: float = 1.0,
+             exc_scale: float = 1.0, global_floor: float = 0.0,
+             spark_gain: float = 0.35, ray_gain: float = 0.30) -> np.ndarray:
+    """普通光照按完整范围还原；spark/rays 额外加增益。"""
+    e = np.asarray(emis, dtype=np.float32)
+    if spark is None:
+        p = float(np.percentile(e, 99.9))
+        if p <= 1e-6:
+            return np.zeros_like(e)
+        q = 1.0 - np.exp(-np.clip(e / p, 0.0, 4.0) * 1.6)
+        q /= (1.0 - np.exp(-1.6))
+        return _gauss(np.clip(q, 0.0, 1.0).astype(np.float32), 2)
+
+    # 硬高光从普通漫反射里剥出来，避免被 base_scale 压暗
+    base = np.clip(e - 0.45 * np.clip(spark, 0.0, 1.0), 0.0, 1.0)
+    p = float(np.percentile(base, 99.9))
+    if p <= 1e-6:
+        qb = np.zeros_like(base)
+    else:
+        qb = 1.0 - np.exp(-np.clip(base / p, 0.0, 4.0) * 1.6)
+        qb = np.clip(qb / (1.0 - np.exp(-1.6)), 0.0, 1.0)
+
+    m = np.ones_like(e) if mask is None else np.clip(mask, 0.0, 1.0)
+    has_light = float(np.clip(float(m.max()) * 50.0, 0.0, 1.0))
+    q = global_floor * has_light + floor * m + base_scale * qb
+    # 普通光照不压缩；只在局部峰值（星光/涟漪）与光束上额外加增益
+    q = q + exc_scale * (spark_gain * np.clip(spark, 0.0, 1.0))
+    if rays is not None:
+        q = q + ray_gain * np.clip(rays, 0.0, 1.0)
+    return _gauss(np.clip(q, 0.0, 1.0).astype(np.float32), 2)
 
 
 def gain_of(emis: np.ndarray, gmax: float, lift: float = 1.0) -> np.ndarray:
     """发光权重 → 线性增益；lift 整体抬升，gmax 只作用于发光权重。"""
-    # 高光增益要扣掉整体抬升的部分：整体已经抬了 lift 倍，高光只需再补 (b - lift + 1)，
-    # 这样整体变亮的同时，高光与中调的差距反而被压缩（用户要的"减少差距"）。
+    # 整体抬升 lift 倍后，高光只补差值，避免差距被放大。
     b = 2.0 ** (gmax * emis)
     extra = np.maximum(1.0, b - (lift - 1.0))
     return (lift * extra).astype(np.float32)

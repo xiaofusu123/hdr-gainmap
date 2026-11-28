@@ -1,7 +1,4 @@
-"""严格校验 HDR 产物：Ultra HDR / 16bit PQ PNG / 10-12bit HEIC / AVIF / 24bit JXL。
-
-Ultra HDR 部分镜像 Android v1.1 与 libultrahdr 的 hasValidMpfAssociation()：
-errors 表示解码器会忽略或报错，warnings 表示能显示但不合规。
+"""校验 HDR 产物：Ultra HDR / PNG / HEIC / AVIF / JXL。
 
     python -m hdrgainmap.validate out/x_ultrahdr.jpeg out/x_hdr16_pq.png
 """

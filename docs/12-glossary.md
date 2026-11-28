@@ -24,7 +24,7 @@
 
 **Bit depth（色深 / 位深）** — 每个通道的量化位数。8bit=256 级，10bit=1024，12bit=4096，16bit=65536。位深决定渐变是否 banding，与色域无关。见 [03](03-color-gamut-and-depth.md)。
 
-**Bloom（泛光）** — 高光溢出到周围像素的后期效果，模拟镜头/眼睛的散射。本项目用 `halo` + `finalize` 近似。见 [10](10-light-and-rendering.md)。
+**Bloom（泛光）** — 高光溢出到周围像素的后期效果，模拟镜头/眼睛的散射。本项目用 `spark` 的多尺度高斯混合与 `finalize` 的轻度低通近似。见 [13](13-light-simulation.md)。
 
 **BRDF（双向反射分布函数）** — `f_r = dL_o/dE_i`，描述表面对入射光的反射分布。满足互易性和能量守恒。见 [10](10-light-and-rendering.md)。
 
@@ -84,13 +84,15 @@
 
 **Gain map（增益图）** — 与 SDR 基图配套的图，存每个像素的 log2 增益；显示端按能力乘上去还原 HDR。可以是单通道，也可以是 RGB 三通道。见 [04](04-gain-map.md)。
 
+**Gain weight q（增益权重）** — [0,1] 的逐像素 log2 增益权重：`0` 表示不抬（停在 203 nits），`1` 表示到 `peak_nits`。见 [13](13-light-simulation.md)。
+
 **Gamma（伽马）** — 幂函数形式的传递曲线，`V = L^(1/γ)`。SDR 显示约 2.2–2.4；增益图的 `Gamma` 字段默认 1.0。见 [02](02-pq-and-brightness.md)。
 
 **GContainer** — Ultra HDR 在 XMP 里描述"主图 + 增益图"目录的命名空间（`Container:Directory`）。见 [05](05-jpeg-ultra-hdr.md)。
 
 **GI（全局光照）** — 直接光 + 间接光的统称。见 [10](10-light-and-rendering.md)。
 
-**Guided filter（导向滤波）** — He 等 2010 提出的保边平滑：用引导图约束局部线性模型，`O(N)`。本项目用它算光照扩散和 AO，避免普通高斯把物体边界抹平。见 [10](10-light-and-rendering.md)。
+**Guided filter（导向滤波）** — He 等 2010 提出的保边平滑：用引导图约束局部线性模型，`O(N)`。本项目用它平滑亮度场、计算 AO 的 near 项，避免普通高斯把物体边界抹平。见 [10](10-light-and-rendering.md)、[13](13-light-simulation.md)。
 
 ## H
 
@@ -110,7 +112,7 @@
 
 **Inverse-square law（平方反比）** — 点光源照度 `E = I/r²`。见 [10](10-light-and-rendering.md)。
 
-**Irradiance（辐照度）** — 单位面积接收的辐射功率，`E = ∫L cosθ dω`，单位 W/m²。见 [10](10-light-and-rendering.md)。
+**Irradiance（辐照度）** — 单位面积接收的辐射功率，`E = ∫L cosθ dω`，单位 W/m²。本项目存的是 p99.5 归一化后的**相对场**，不是物理 W/m²。见 [10](10-light-and-rendering.md)、[13](13-light-simulation.md)。
 
 **ISO 21496-1** — 增益图元数据的国际标准（2025），JPEG/HEIF/AVIF 通用。支持 1 或 3 通道；三通道时标志位 `0x80`，总 141 字节。见 [04](04-gain-map.md)。
 
@@ -156,6 +158,8 @@
 
 **Path tracing（路径追踪）** — 用蒙特卡洛采样解渲染方程的方法，无偏，噪声 `O(1/√N)`。见 [10](10-light-and-rendering.md)。
 
+**Peak nits（目标峰值）** — 输出 HDR 允许达到的最高绝对亮度。默认自动：由画面中位亮度与光源覆盖率估 `gmax`，`peak_nits = 203·2^gmax`；显式 `--peak-nits` 可覆盖。见 [13](13-light-simulation.md)。
+
 **Photon mapping（光子映射）** — 两遍法全局光照，先从光源发光子再密度估计，有偏但适合焦散。见 [10](10-light-and-rendering.md)。
 
 **Per-channel gain（分通道增益）** — 为 R/G/B 各存一个增益，而不是共用一个亮度增益。修正光源色偏（暖光下蓝通道需要更多 headroom）。见 [04](04-gain-map.md)。
@@ -178,9 +182,13 @@
 
 **Rayleigh scattering（瑞利散射）** — 小颗粒散射，强度 `∝ 1/λ⁴`，解释天空蓝、夕阳红。见 [10](10-light-and-rendering.md)。
 
+**Rays（光束）** — 8 方向最大值递推得到的屏幕空间光束/光晕场，以 `0.30` 额外权重进入 `q`。见 [13](13-light-simulation.md)。
+
 **Rendering equation（渲染方程）** — Kajiya 1986 给出的光传输积分方程，路径追踪的理论基础。见 [10](10-light-and-rendering.md)。
 
 ## S
+
+**Spark（局部峰值）** — 像素亮度除以局部高斯均值后的局部峰值响应，`spark = smoothstep(p0, p1, y/(gauss(y, pr)+1e−3))`；以 `0.35` 额外权重进入 `q`。见 [13](13-light-simulation.md)。
 
 **SDR（标准动态范围）** — 参考白约 100 cd/m²、动态范围 5–8 stops 的传统显示/格式约定。见 [01](01-hdr-and-sdr.md)。
 
@@ -193,6 +201,8 @@
 ## T
 
 **Tint（色偏）** — 分通道增益里按"通道线性值/亮度"算出的相对色偏，`tint = clip((L_c/L)^0.35, 0.85, 1.15)`。见 [04](04-gain-map.md)。
+
+**Transmittance / τ（透射率代理）** — 亮度场上的透射代理 `τ = 0.25 + 0.75·smoothstep(0.02, 0.30, Y)`，暗处更易挡光；用于 `_ray_march` 的逐步衰减，不是屏幕空间阴影。见 [13](13-light-simulation.md)。
 
 **Tone mapping（色调映射）** — 把 HDR 范围压到显示能力内的过程。与增益图方向相反。见 [04](04-gain-map.md)。
 
@@ -216,35 +226,29 @@
 
 ## 符号速查
 
-| 符号          | 含义                | 单位/范围             |
-| ----------- | ----------------- | ----------------- |
-| `L` / `Lv`  | 辐射亮度 / 亮度         | W/(m²·sr) / cd/m² |
-| `E` / `Ev`  | 辐照度 / 照度          | W/m² / lx         |
-| `I`         | 发光强度              | cd                |
-| `Φ`         | 光通量               | lm                |
-| `Y`         | 线性亮度（luma）        | 0–1 或 cd/m²       |
-| `ρ`         | 反射率               | 0–1               |
-| `θ`         | 角度                | rad/deg           |
-| `λ`         | 波长                | nm                |
-| `Ω`         | 立体角               | sr                |
-| `g`         | 增益                | ≥1                |
-| `gmax`      | 最大增益（log2）        | 1.12–1.45         |
-| `gmax_c`    | 第 c 通道的最大增益（log2） | 三通道各自 1.0–1.5     |
-| `gmax_meta` | 实际写入元数据的最大增益      | `max(gmax_c)`     |
-| `em`        | 归一化发光度            | 0–1               |
-| `emis`      | 发光度（finalize 前）   | 0–1               |
-| `expo_c`    | 第 c 通道的 log2 曝光量  | `gmax·emis·w_c`   |
-| `w_c`       | 第 c 通道的光色权重       | 0.8–1.25          |
-| `tint_c`    | 第 c 通道的色偏修正       | 0.85–1.15         |
-| `cover`     | 光源覆盖率             | 0–1               |
-| `depth`     | 深度代理              | 0–1（1 = 最远）       |
-| `t`         | 亮度自适应参数           | 0–1               |
-| `ao`        | 环境光遮蔽近似           | 0.45–1.0          |
-| `env`       | 环境光包络             | 0–1               |
-| `irr`       | 光场辐照度             | 0–1               |
-| `spark`     | 点状高光项             | 0–1               |
-| `halo`      | 高光混合系数            | 0.10–0.16         |
-| `hr`        | 高光模糊半径            | 1–3 px（按图缩放）      |
+| 符号 | 含义 | 单位/范围 |
+| --- | --- | --- |
+| `L` | 绝对亮度 | cd/m² |
+| `Y` | 线性亮度（luma） | 0–1 |
+| `E` | 相对辐照度（p99.5 归一） | 0–1 |
+| `I_i` | 第 i 个源的相对强度 | 0.05–1 |
+| `R_i` | 源等效半径 | px（640 网格） |
+| `q` | 增益权重 | 0–1 |
+| `gmax` | 最大 log2 增益 | 0.98–4.30 |
+| `peak_nits` | 目标峰值亮度 | 100–10000 cd/m² |
+| `expo_c` | 第 c 通道 log2 曝光 | `gmax·q·w_c·tint_c` |
+| `gmax_meta` | 写入元数据的最大增益 | `max_c(expo_max_c) = gmax` |
+| `w_c` | 光色通道权重 | 0.80–1.25 |
+| `tint_c` | 色偏修正 | 0.85–1.15 |
+| `spark` / `rays` | 局部峰值 / 光束场 | 0–1 |
+| `τ` | 逐步透射代理 | 0–1 |
+| `depth` | 深度代理 | 0–1（1 = 最远） |
+| `ao` | 环境光遮蔽近似 | 0.45–1.0 |
+| `ρ` | 反射率 | 0–1 |
+| `Φ` | 光通量 | lm |
+| `θ` | 角度 | rad/deg |
+| `λ` | 波长 | nm |
+| `Ω` | 立体角 | sr |
 
 ## 单位速查
 

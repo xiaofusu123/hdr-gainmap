@@ -1,8 +1,4 @@
-"""光场分析：光源 → 光线步进 → 辐照度 → 空间透视，在降采样图上完成。
-
-从亮度场反推光源（>p97）、8 方向衰减光束、多尺度扩散与空气透视；
-``adapt()`` 与它共用同一份场景统计。
-"""
+"""光场分析：光源、8 方向光束、多尺度扩散与空气透视。"""
 
 from __future__ import annotations
 
@@ -186,9 +182,13 @@ def analyze(rgb: np.ndarray, y: np.ndarray | None = None,
     # 4) 空间透视：远景衰减 + 极少量大气光
     depth = _depth_proxy(ys)
     atten = np.exp(-AERIAL_BETA * depth)
-    field = field * atten + AERIAL_SKY * (1.0 - atten) * float(np.percentile(ys, 90))
-    field *= 0.25 + 0.75 * ys
-    field /= max(float(np.percentile(field, 99.5)), 1e-6)
+    if has_light:
+        field = field * atten + AERIAL_SKY * (1.0 - atten) * float(np.percentile(ys, 90))
+        field *= 0.25 + 0.75 * ys
+        top = float(np.percentile(field, 99.5))
+        field = field / top if top > 1e-6 else np.zeros_like(field)
+    else:
+        field = np.zeros_like(ys)
     irr = np.clip(field, 0.0, 1.0).astype(np.float32)
 
     # 5) AO：局部/大范围亮度，凹缝 <1
@@ -228,15 +228,22 @@ def analyze(rgb: np.ndarray, y: np.ndarray | None = None,
     )
 
 
-def adapt(y: np.ndarray, scene: Scene | None = None) -> dict:
-    """按中位亮度（曝光）与光源覆盖率算 gmax / 泛光 / 受光权重。"""
+def adapt(y: np.ndarray, scene: Scene | None = None, *,
+          peak_nits: float | None = None, sdr_white: float = 203.0) -> dict:
+    """按中位亮度算泛光/受光权重；不指定峰值时按画面自动定 gmax。"""
     p50 = float(np.percentile(y, 50))
     t = float(np.clip(p50 / 0.60, 0.0, 1.0))
 
-    # 光源太多（整片烟花）时略收峰值，避免 gmax 顶满
-    cover = 0.0
-    if scene is not None:
-        cover = float(np.clip(scene.stats.get("source_pct", 0.0) / 12.0, 0.0, 1.0))
+    if peak_nits is None:
+        # 旧版 0.3.3 的自适应峰值：亮图低一些、暗图高一些；画面里光源越多越收敛
+        cover = 0.0
+        if scene is not None:
+            cover = float(np.clip(scene.stats.get("source_pct", 0.0) / 12.0, 0.0, 1.0))
+        gmax = round((2.2 - 0.6 * t) * 0.70 * (1.0 - 0.10 * cover), 3)
+        peak = round(float(sdr_white) * (2.0 ** gmax), 1)
+    else:
+        peak = max(float(peak_nits), float(sdr_white) + 1.0)
+        gmax = round(float(np.log2(max(peak / float(sdr_white), 1.0))), 3)
 
     cfg = {
         "pr": 25,
@@ -244,7 +251,7 @@ def adapt(y: np.ndarray, scene: Scene | None = None) -> dict:
         "p1": 2.90,
         "halo": round(0.16 - 0.06 * t, 3),
         "hr": max(1, round(3 - 2 * t)),
-        "gmax": round(min((2.2 - 0.6 * t) * 0.70 * (1.0 - 0.10 * cover), 1.45), 3),
+        "gmax": gmax,
         "lift": 1.0,
         "base_lit": round(0.78 - 0.16 * t, 3),
         "base_spark": 0.45,
@@ -256,6 +263,10 @@ def adapt(y: np.ndarray, scene: Scene | None = None) -> dict:
         "area_lo": 0.35,
         "area_hi": 0.85,
         "base_white": 0.18,
+        "base_bounce": 0.10,
+        "base_glow": 0.30,
+        "peak_nits": float(peak),
+        "sdr_white": float(sdr_white),
     }
     return cfg
 

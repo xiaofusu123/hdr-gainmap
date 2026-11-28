@@ -1,8 +1,4 @@
-"""WebGPU 后端：PQ 编码与增益系数的逐像素数学放到显卡上；不可用时调用方回退 NumPy。
-
-着色器只做查表与乘加：sRGB 解码、tint、exp2、PQ 都采样 ``lut`` 里的同一张表，
-因此与 CPU 路径对齐到码值。强依赖只有 ``wgpu``（pip 包，自带原生库）。
-"""
+"""WebGPU 后端：PQ/tint/exp2 查表与乘加；不可用时回退 NumPy。"""
 from __future__ import annotations
 
 import os
@@ -59,6 +55,11 @@ fn tinted(lin: vec3<f32>, lum: f32, w: vec3<f32>) -> vec3<f32> {{
     c = c / (0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z);
     return c;
 }}
+fn expo_at(lin: vec3<f32>, lum: f32, e: f32, peak: f32, w: vec3<f32>) -> vec3<f32> {{
+    let raw = max(e * tinted(lin, lum, w), vec3<f32>(0.0));
+    let m = max(raw.x, max(raw.y, raw.z));
+    return raw * min(1.0, peak / max(m, 1e-6));   // 峰值钳位，保色相
+}}
 fn bt2020(x: vec3<f32>) -> vec3<f32> {{
     return vec3<f32>(
         0.627404 * x.x + 0.329283 * x.y + 0.043313 * x.z,
@@ -89,10 +90,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lin = vec3<f32>(srgb_at(rgb[i * 3u]), srgb_at(rgb[i * 3u + 1u]),
                         srgb_at(rgb[i * 3u + 2u]));
     let lum = 0.2126 * lin.x + 0.7152 * lin.y + 0.0722 * lin.z;
-    let e = P.gmax * emis[i];
-    let c = tinted(lin, lum, vec3<f32>(P.w0, P.w1, P.w2));
-    let hdr = bt2020(lin * vec3<f32>(exp2_at(e * c.x), exp2_at(e * c.y),
-                                     exp2_at(e * c.z))) * 203.0;
+    let expo = expo_at(lin, lum, P.gmax * emis[i], P.gmax,
+                       vec3<f32>(P.w0, P.w1, P.w2));
+    let hdr = bt2020(lin * vec3<f32>(exp2_at(expo.x), exp2_at(expo.y),
+                                     exp2_at(expo.z))) * 203.0;
     let q = vec3<f32>(pq_at(hdr.x), pq_at(hdr.y), pq_at(hdr.z));
     out[i * 3u]      = u32(round(q.x * 65535.0));
     out[i * 3u + 1u] = u32(round(q.y * 65535.0));
@@ -111,9 +112,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lin = vec3<f32>(srgb_at(rgb[i * 3u]), srgb_at(rgb[i * 3u + 1u]),
                         srgb_at(rgb[i * 3u + 2u]));
     let lum = 0.2126 * lin.x + 0.7152 * lin.y + 0.0722 * lin.z;
-    let e = P.gmax * emis[i];
-    let c = tinted(lin, lum, vec3<f32>(P.w0, P.w1, P.w2));
-    let expo = max(e * c, vec3<f32>(0.0));   // 负值会让 bitcast 排到正数前面
+    let expo = expo_at(lin, lum, P.gmax * emis[i], P.gmax,
+                       vec3<f32>(P.w0, P.w1, P.w2));
     out[i * 3u]      = expo.x;
     out[i * 3u + 1u] = expo.y;
     out[i * 3u + 2u] = expo.z;

@@ -95,12 +95,13 @@ def test_channel_terms_keep_luminance() -> None:
     """分通道权重按亮度归一：加权亮度增益仍等于 2^(gmax·emis)。"""
     rng = np.random.default_rng(11)
     rgb = rng.random((6, 5, 3), dtype=np.float32)
-    emis = rng.random((6, 5), dtype=np.float32)
+    emis = rng.random((6, 5), dtype=np.float32) * 0.7   # 不触发峰值钳位
     w = np.array([1.08, 1.0, 0.90], dtype=np.float32)
     _, expo = _channel_terms(rgb, emis, 1.2, w)
     lum_gain = (0.2126 * np.exp2(expo[..., 0]) + 0.7152 * np.exp2(expo[..., 1])
                 + 0.0722 * np.exp2(expo[..., 2]))
     assert np.allclose(lum_gain, np.exp2(1.2 * emis), rtol=0.01)
+    assert np.all(expo <= 1.2 + 1e-6)
 
 
 def test_large_flat_region_penalised() -> None:
@@ -125,6 +126,46 @@ def test_gain_monotonic() -> None:
     emis = np.linspace(0.0, 1.0, 33, dtype=np.float32)
     gain = gainmap.gain_of(emis, 1.2)
     assert np.all(np.diff(gain) >= 0)
+
+
+def test_flat_scene_zero_gain() -> None:
+    """没有光源的平坦画面：q 全 0（增益可以为 0，不加强制底）。"""
+    img = np.full((120, 160, 3), 0.5, np.float32)
+    cfg = gainmap.adapt_params(img)
+    _, emis = gainmap.emissive(img, cfg)
+    q = gainmap.finalize(emis)
+    assert float(q.max()) == 0.0, float(q.max())
+
+
+def test_emitter_reaches_peak_nits() -> None:
+    """暗底 + 小光点：q 到 1，PQ 峰值应落在目标 peak_nits 附近。"""
+    from hdrgainmap import light
+
+    yy, xx = np.mgrid[:96, :128]
+    img = np.full((96, 128, 3), 0.01, np.float32)
+    img[(yy - 48) ** 2 + (xx - 64) ** 2 < 36] = 1.0
+    y = gainmap.luma(img)
+    scene = light.analyze(img, y)
+    cfg = light.adapt(y, scene, peak_nits=1000.0)
+    _, q = gainmap.emissive(img, cfg, y, scene)
+    q = gainmap.finalize(q)
+    assert float(q.max()) > 0.99
+    w = gainmap.channel_weights(img, scene=scene)
+    _, peak = _hdr_code(img, q, cfg["gmax"], w)
+    assert 850.0 < peak < 1150.0, peak
+
+
+def test_flat_scene_has_no_irradiance() -> None:
+    """没有光源的平坦画面不能凭空生成辐照度/大气光，否则整幅图会被抬起。"""
+    from hdrgainmap import light
+
+    img = np.full((96, 128, 3), 0.5, np.float32)
+    y = gainmap.luma(img)
+    scene = light.analyze(img, y)
+    assert float(scene.irradiance.max()) == 0.0, float(scene.irradiance.max())
+    cfg = light.adapt(y, scene, peak_nits=1000.0)
+    _, emis = gainmap.emissive(img, cfg, y, scene)
+    assert float(gainmap.finalize(emis).max()) == 0.0
 
 
 def test_atomic_write(tmp_path: Path) -> None:
@@ -334,7 +375,7 @@ def test_lut_matches_exact_math() -> None:
 
 
 def test_gpu_field_matches_cpu() -> None:
-    """GPU 光场：模糊、导向滤波与五层判据都要和 CPU 版逐点对齐。"""
+    """GPU 光场：模糊、导向滤波与增益权重都要和 CPU 版逐点对齐。"""
     from hdrgainmap import gainmap, gpufield, light
 
     if not gpufield.available():
@@ -355,9 +396,9 @@ def test_gpu_field_matches_cpu() -> None:
     _, ref_emis = gainmap.emissive(rgb, cfg, y, scene)
     ref_fin = gainmap.finalize(ref_emis)
     _, gpu_emis = gpufield.emissive(y, cfg, scene.irradiance, scene.ao)
-    gpu_fin = gpufield.finalize(gpu_emis)
+    gpu_fin = gainmap.finalize(gpu_emis)
     assert np.abs(ref_emis - gpu_emis).max() < 2e-3
-    assert np.abs(ref_fin - gpu_fin).max() < 5e-4
+    assert np.abs(ref_fin - gpu_fin).max() < 2e-3
 
     g1 = gainmap.gain_of(ref_fin, cfg["gmax"])
     g2 = gainmap.gain_of(gpu_fin, cfg["gmax"])
@@ -366,3 +407,20 @@ def test_gpu_field_matches_cpu() -> None:
     c2 = np.log2(np.maximum(g2, 1e-6)) / np.log2(mx)
     assert np.abs(np.floor(np.clip(c1, 0, 1) * 255)
                   - np.floor(np.clip(c2, 0, 1) * 255)).max() <= 1
+
+
+def test_gpu_expo_matches_cpu() -> None:
+    """GPU 的分通道 log2 曝光（含峰值钳位）必须和 CPU 逐点一致。"""
+    from hdrgainmap import gpu
+
+    if not gpu.available():
+        pytest.skip("没有可用的 WebGPU 适配器")
+
+    rng = np.random.default_rng(17)
+    rgb = rng.random((40, 64, 3), dtype=np.float32)
+    emis = rng.random((40, 64), dtype=np.float32)
+    w = np.array([1.08, 1.0, 0.90], dtype=np.float32)
+    _, ref = _channel_terms(rgb, emis, 1.5, w)
+    got, _ = gpu.expo(rgb, emis, 1.5, w)
+    assert np.abs(ref - got).max() < 2e-4
+    assert np.all(got <= 1.5 + 1e-4)

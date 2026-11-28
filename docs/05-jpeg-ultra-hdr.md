@@ -173,11 +173,11 @@ until primary_len' == primary_len  (最多 8 次)
 **必须用元素形式**：
 
 ```xml
-<hdrgm:GainMapMax>1.45</hdrgm:GainMapMax>          ✅
+<hdrgm:GainMapMax>2.30</hdrgm:GainMapMax>          ✅
 <hdrgm:Version>1.0</hdrgm:Version>
 ```
 
-而不是属性形式 `hdrgm:GainMapMax="1.45"`。部分 Android 16 / 荣耀设备只解析元素形式，属性形式会让高光变黑（增益被当成 0）。
+而不是属性形式 `hdrgm:GainMapMax="2.30"`。部分 Android 16 / 荣耀设备只解析元素形式，属性形式会让高光变黑（增益被当成 0）。
 
 ## 3.6 ISO 21496-1 段
 

@@ -1,8 +1,4 @@
-"""AVIF（AV1 still）封装：ffmpeg 编码，再改写 colr/nclx。
-
-ffmpeg 的 avif muxer 把 nclx 写成 primaries=2/transfer=2（unspecified），
-所以编码后定位 nclx box 改写 7 字节。12bit 用 libaom（profile 2），10bit 可退 SVT-AV1。
-"""
+"""AVIF 封装：ffmpeg 编码后改写 nclx 为 BT.2020 + PQ。"""
 from __future__ import annotations
 
 import shutil

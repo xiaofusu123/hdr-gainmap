@@ -1,9 +1,4 @@
-"""一条龙：源图 → 光场 → 分通道增益 → 各格式的 HDR 母版。
-
-jpeg Ultra HDR（MPF + XMP + ISO 21496-1）、png 16bit PQ、
-heic10/12 HEVC Main10/12、avif 12bit AV1、jxl 24bit JPEG XL。
-统一 BT.2020 + PQ；HDR 按行分块编码，增益图全分辨率 RGB、量化前抖动。
-"""
+"""源图 → 光场 → 分通道增益 → 六种 HDR 封装。"""
 from __future__ import annotations
 
 import io
@@ -86,10 +81,7 @@ def _source_dpi(im: Image.Image) -> float:
 
 def _channel_terms(rgb: np.ndarray, emis: np.ndarray, gmax: float,
                    weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """返回 (线性 RGB, 每通道 log2 增益)。tint 按像素色相微调，再按亮度归一。
-
-    幂运算全部查 ``lut``：与 GPU 共用同一张表，两边结果对齐到码值。
-    """
+    """返回 (线性 RGB, 每通道 log2 增益)。"""
     lin = lut.srgb_to_linear(rgb)
     lum = np.maximum(np.float32(0.2126) * lin[..., 0]
                      + np.float32(0.7152) * lin[..., 1]
@@ -97,7 +89,12 @@ def _channel_terms(rgb: np.ndarray, emis: np.ndarray, gmax: float,
     w = lut.tint(lin / lum[..., None]) * weights.astype(np.float32)
     w /= (np.float32(0.2126) * w[..., 0] + np.float32(0.7152) * w[..., 1]
           + np.float32(0.0722) * w[..., 2])[..., None]
-    return lin, (np.float32(gmax) * emis[..., None] * w).astype(np.float32)
+    expo = np.float32(gmax) * emis[..., None] * w
+    # 峰值钳位：色彩 tint 会把某个通道推到 gmax 之上；按像素等比缩小，
+    # 保色相、不裁通道，并保证任一通道的 log2 曝光都不超过 gmax。
+    top = expo.max(axis=-1, keepdims=True)
+    expo *= np.minimum(1.0, np.float32(gmax) / np.maximum(top, np.float32(1e-6)))
+    return lin, expo.astype(np.float32)
 
 
 def _hdr_band(rgb: np.ndarray, emis: np.ndarray, gmax: float,
@@ -179,6 +176,7 @@ def build(src: str | Path, outdir: str | Path, formats: tuple[str, ...] = FORMAT
           quality: int = QUALITY, dpi: float | None = None,
           debug: bool = False,
           lift: float | None = None, peak_scale: float | None = None,
+          peak_nits: float | None = None,
           embed_icc: bool = True, iso_flags: int = 0x40,
           alpha_bg: tuple[int, int, int] = (0, 0, 0),
           tile_rows: int = 2048, use_gpu: bool = False, jobs: int = 1,
@@ -206,7 +204,12 @@ def build(src: str | Path, outdir: str | Path, formats: tuple[str, ...] = FORMAT
         raise ValueError(f"quality 必须在 1–100，收到 {quality}")
     if dpi is not None and float(dpi) <= 0:
         raise ValueError(f"dpi 必须为正数，收到 {dpi}")
+    if peak_nits is not None and not 100.0 <= float(peak_nits) <= 10000.0:
+        raise ValueError(f"peak_nits 必须在 100–10000，收到 {peak_nits}")
 
+    # 同一进程连续处理多张图时，上一次的全幅缓冲可能还留在池里；先压回预算，
+    # 否则大图 + 大图的组合会把 8GB 卡推到 OOM / readback 挂起。
+    gpufield.trim_pool()
     if use_gpu:                                  # 与读图/光场并行建管线
         threading.Thread(target=gpu.warm, daemon=True).start()
 
@@ -233,24 +236,46 @@ def build(src: str | Path, outdir: str | Path, formats: tuple[str, ...] = FORMAT
     notify("分析光场 …")
     y = gainmap.luma(rgb)
     scene = light.analyze(rgb, y)
-    cfg = gainmap.adapt_params(rgb, y=y, scene=scene)
+    cfg = light.adapt(y, scene, peak_nits=(None if peak_nits is None else float(peak_nits)))
     if lift is not None:
         cfg["lift"] = float(lift)
     if peak_scale is not None:
-        cfg["gmax"] = round(cfg["gmax"] / gainmap.PEAK_SCALE * float(peak_scale), 3)
-    on_gpu_field = use_gpu and gpufield.available()
-    if on_gpu_field:
+        # 旧参数：相对峰值倍率；现在 gmax 直接来自 peak_nits，倍率折算成 EV 偏移
+        cfg["gmax"] = round(cfg["gmax"] + float(np.log2(max(float(peak_scale), 1e-3))), 3)
+    # 全分辨率判据在 CPU 上要占几 GB；q 本来就是低频场，大图在 1600px 上算完
+    # 再双线性放大。GPU 光场在 >12MP 时会把整批全幅缓冲堆到显存里，驱动偶发
+    # 挂起（GPU 0%、readback 不返回），所以大图直接走低频 CPU 路径。
+    big = y.size > 12_000_000
+    on_gpu_field = (not big) and use_gpu and gpufield.available()
+    if big:
+        ys, _ = light._downsample(y, 1600)
+        irr_s = light._downsample(scene.irradiance, 1600)[0]
+        ao_s = light._downsample(scene.ao, 1600)[0]
+        rays_s = light._downsample(scene.rays, 1600)[0]
+        spark_s = gainmap.spark_field(ys, cfg["pr"], cfg["p0"], cfg["p1"])
+        low = type("LowScene", (), {
+            "irradiance": irr_s, "ao": ao_s,
+            "light_color": scene.light_color, "stats": scene.stats,
+        })()
+        _, e_s = gainmap.emissive(rgb, cfg, y=ys, scene=low)
+        q_s = gainmap.finalize(e_s, mask=irr_s, spark=spark_s, rays=rays_s)
+        emis = light._upsample(q_s, y.shape)
+    elif on_gpu_field:
         try:
             emis = gpufield.emissive(y, cfg, scene.irradiance, scene.ao)[1]
-            emis = gpufield.finalize(emis)
+            spark = gainmap.spark_field(y, cfg["pr"], cfg["p0"], cfg["p1"])
+            emis = gainmap.finalize(emis, mask=scene.irradiance,
+                                    spark=spark, rays=scene.rays)
         except Exception as exc:                     # noqa: BLE001  显存不足等
             # 大图在 8GB 卡上仍可能 OOM：降级到 CPU，而不是整张图失败
             notify(f"GPU 光场失败，改用 CPU：{exc}")
             gpufield.disable(exc)
             on_gpu_field = False
-    if not on_gpu_field:
+    if not big and not on_gpu_field:
         _, emis = gainmap.emissive(rgb, cfg, y=y, scene=scene)
-        emis = gainmap.finalize(emis)
+        spark = gainmap.spark_field(y, cfg["pr"], cfg["p0"], cfg["p1"])
+        emis = gainmap.finalize(emis, mask=scene.irradiance,
+                                spark=spark, rays=scene.rays)
     del y
     w_light = gainmap.channel_weights(rgb, scene=scene)
     # 全分辨率光场（y/irradiance/ao/depth）只有判据用；70MP 时四张浮点图约 1.1 GB
@@ -269,6 +294,7 @@ def build(src: str | Path, outdir: str | Path, formats: tuple[str, ...] = FORMAT
         "dpi": dpi,
         "transfer": TRANSFER,
         "gmax": cfg["gmax"],
+        "peak_nits_target": float(cfg["peak_nits"]),
         "files": {},
         "errors": {},
         "stats": {
@@ -277,6 +303,7 @@ def build(src: str | Path, outdir: str | Path, formats: tuple[str, ...] = FORMAT
             "untouched_pct": float(stats["untouched_pct"]),
             "gt2x_pct": float(stats["gt2x_pct"]),
             "peak_nits": float(peak_nits),
+            "peak_nits_target": float(cfg["peak_nits"]),
         },
         "timings": timings,
         "gpu": gpu.info() if (use_gpu and gpu.available()) else None,

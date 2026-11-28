@@ -1,8 +1,4 @@
-"""共享查找表：sRGB 解码、tint、exp2、PQ。
-
-同一张表由 CPU 与 GPU 以同一段插值代码采样，逐像素结果可对齐到 1 个码值以内；
-GPU 侧只做乘加，不再调 pow。
-"""
+"""共享查找表：sRGB、tint、exp2、PQ；CPU/GPU 同表对齐。"""
 from __future__ import annotations
 
 import numpy as np

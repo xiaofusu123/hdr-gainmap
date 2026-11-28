@@ -1,9 +1,4 @@
-"""24bit HDR JPEG XL：PQ/HLG 码值经 PFM 交给 cjxl 无损封装。
-
-cjxl 不读 PNG 的 PQ 标记；PFM 的 float32 正好装下 24bit 整数码值，
-``--override_bitdepth=24`` 避免伪高位深。DPI 写容器 Exif box（JXL 无原生分辨率字段）。
-工具查找：HDRGAINMAP_CJXL / HDRGAINMAP_JXLINFO，其次 PATH。
-"""
+"""24bit HDR JPEG XL：PFM → cjxl，避免伪高位深。"""
 from __future__ import annotations
 
 import os

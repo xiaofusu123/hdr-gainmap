@@ -1,15 +1,15 @@
 ---
 title: hdr-gainmap 使用说明
 slug: hdr-gainmap
-summary: 把 8bit SDR 插画转成六种 HDR 封装：先建一张光场图，再按 R/G/B 分别给增益，只抬“在发光”的区域。
-description: hdr-gainmap 不靠 AI 提亮，而是用光线步进、多尺度漫反射、环境光遮蔽与大面积平亮惩罚判断哪里在发光，再按逐通道增益生成 Ultra HDR JPEG、16bit PNG、10/12bit HEIC、12bit AVIF 和 24bit JPEG XL。全部输出统一 PQ + BT.2020，默认质量优先，并内置容器合规校验。
+summary: 把 8bit SDR 插画转成六种 HDR 封装：先按场景光照估出增益权重 q（可以为 0），峰值由画面自动决定，只抬受光、高光与光束照亮的区域。
+description: hdr-gainmap 不靠 AI 提亮：先检测光源、算多尺度漫反射与 8 方向光束，用平滑受光判据得到每个像素的增益权重 q，再自动定 PQ 峰值，生成 Ultra HDR JPEG、16bit PNG、10/12bit HEIC、12bit AVIF 和 24bit JPEG XL。全部输出统一 PQ + BT.2020，默认质量优先，并内置容器合规校验。
 ---
 
 **语言 / Language**：[简体中文](README.md)（当前） · [English](README.en.md)
 
 # hdr-gainmap
 
-把 8bit SDR 插画转成 HDR 母版：一条命令输出 Ultra HDR JPEG、16bit PNG、10/12bit HEIC、12bit AVIF 与 24bit JPEG XL。不设档位，增益按每张图自己的光场计算——而且是 R/G/B 各算一份。
+把 8bit SDR 插画转成 HDR 母版：一条命令输出 Ultra HDR JPEG、16bit PNG、10/12bit HEIC、12bit AVIF 与 24bit JPEG XL。PQ 峰值默认由画面自动决定，也可用 `--peak-nits` 固定；每个像素的增益权重 `q` 由场景光照决定，可以为 0——没有固定底噪，也没有档位。
 
 ## 示例
 
@@ -31,20 +31,20 @@ HDR 预览单独放大：
 
 解码公式：`gain = 2 ** (pixel / 255 * GainMapMax)`，`HDR 线性光 = SDR 线性光 × gain`。三通道时每个通道有自己的 `GainMapMax`。
 
-## 原理：一条光场，六种封装
+## 原理：一张光照图，六种封装
 
-SDR 像素按 sRGB EOTF 还原成线性光 `L_sdr`，每个通道乘各自的增益 `g_c`：
+SDR 像素按 sRGB EOTF 还原成线性光 `L_sdr`，再乘一张由光照决定的逐像素增益权重 `q ∈ [0,1]`：
 
 ```text
-L_hdr,c = g_c · L_sdr,c
-g_c     = 2 ** (gmax · em · w_c · tint_c)
+L_hdr,c = 203 · L_sdr,c · 2 ** (gmax · q · w_c · tint_c)
+gmax    = log2(peak_nits / 203)
 ```
 
-`em ∈ [0,1)` 是归一化发光度，`gmax` 由图像自身的曝光分位数决定，`w_c` 是光色权重，`tint_c` 是表面色偏修正。再转 BT.2020、按 PQ 编码成 cd/m²。
+`q` 不是“发光度”，而是平滑光照场算出的增益权重：受光、辐照、局部高光、白色与环境光各自贡献。平坦灰面没有被任何源照到，`q = 0`；强高光与星光 `q → 1`。`w_c` 是光色权重，`tint_c` 是表面色偏修正，二者只做小幅分通道调整。再转 BT.2020、按 PQ 编码成 cd/m²。
 
-六种产物共用同一个 `em` 与同一组 `gmax_c`，区别只在容器、色深与色度抽样，所以“哪里亮”在六种格式里一致。
+六种产物共用同一个 `q` 与同一组 `gmax_c`，区别只在容器、色深与色度抽样，所以“哪里亮”在六种格式里一致。
 
-* **PQ 是绝对亮度**：`L_hdr` 以 SDR 白 = 203 nits 为基准换算成 cd/m² 再编码（[BT.2408-9](https://www.itu.int/dms_pub/itu-r/opb/rep/R-REP-BT.2408-9-2026-PDF-E.pdf)、[EBU R 167](https://qc.ebu.io/apps/r167/)）。203 nits 在 PQ 码值上约 0.58，把 PQ 文件直接塞进 SDR 查看器会发灰——不是文件坏了，是缺少 HDR 渲染链路。
+* **PQ 是绝对亮度**：`L_hdr` 以 SDR 白 = 203 nits 为基准换算成 cd/m² 再编码（[BT.2408-9](https://www.itu.int/dms_pub/itu-r/opb/rep/R-REP-BT.2408-9-2026-PDF-E.pdf)、[EBU R 167](https://qc.ebu.io/apps/r167/)）。203 nits 在 PQ 码值上约 0.58，把 PQ 文件直接塞进 SDR 查看器会发灰——不是文件坏了，是缺少 HDR 渲染链路。默认峰值由画面统计自动决定（示例图约 565 nits），显式 `--peak-nits 1000` 则 `gmax ≈ 2.30`。
 * **Ultra HDR 不存第二张 HDR 图**：8bit SDR 主图 + 8bit RGB 增益图。增益图在 log2 域归一化到 `[0, GainMapMax]`，解码端按显示器 headroom 插值后乘回 SDR，并按通道各乘各的（[Ultra HDR 规范](https://developer.android.com/media/platform/hdr-image-format)、[ISO/IEC 21496-1](https://www.iso.org/standard/86775.html)）。
 * **其余五种格式**没有增益图：它们直接存 HDR 样本，SDR 回退交给查看器 tone mapping。
 
@@ -65,87 +65,84 @@ g_c     = 2 ** (gmax · em · w_c · tint_c)
 
 照片训练的 ITM（inverse tone mapping）模型在二次元平涂上容易翻车：平涂糊出块状增益、线稿整条发光、纯白死白。而 SDR 插画的高光**本来就已经削顶**，并没有暗藏细节可“恢复”。
 
-所以目标不是恢复高光细节，而是判断“这块像素是不是在发光”，只把发光体在 HDR 屏上抬亮：
+所以目标不是恢复高光细节，而是按光照分配 HDR 的额外亮度：
 
-* **发光体**（灯、星芒、眼神光、高光发丝）拿到明显增益；
-* **被光照到的表面**拿到少量增益；
-* **白发、白墙、皮肤**这类“本来就亮”的大面积区域尽量不动。
+* **光源核心与强高光**（灯、星芒、眼神光、水面碎光）`q` 接近 1，抬到接近 `peak_nits`；
+* **受光与漫反射表面**拿到中等增益，由多尺度漫反射、光束与受光判据决定；
+* **没有光源照到的平坦区域** `q=0`，停在 203 nits；
+* **大面积亮面**是否抬亮取决于有没有受光或高光，而不是“它本来是白的”。
 
-## 算法：先建光场，再判发光
+## 算法：光源 → 漫反射/光束 → 受光判据 → q
 
-整条链路在 `hdrgainmap/light.py` 与 `hdrgainmap/gainmap.py`。光场只算一次，后面所有判据都复用它。
+链路在 `light.py`、`gainmap.py`、`gpufield.py`。`analyze()` 在长边 640 上算一次，输出五张全分辨率场：`irradiance`、`ao`、`depth`、`light_color`、`rays`；不估法线、屏幕空间可见性或高光核，所以线稿/褶皱不会改变增益。
 
-### 1. 光场分析
+### 1. 光源检测
 
-在 640 长边的降采样图上做，最后双线性升回原尺寸：
-
-```python
-src  = clip((Y - p97) / (max - p97), 0, 1) ** 1.4    # 光源像素
-tau  = 0.45 + 0.55 * Y                             # 亮处传播更远
-F    = S + 0.88 * shift(F, dir) * tau               # 40 步 × 8 方向
-diff = Σ w_k · gauss(src, σ_k),  σ_k = base·2^k,  w_k = σ_k^-1.75
-field = 0.68*diff + 0.32*beams                      # 漫反射 + 光束
-field = field * (0.25 + 0.75*Y) * atten + 0.06*(1-atten)*p90
-```
-
-* **光源**：亮度高于第 97 百分位的像素，指数 1.4 让只有明显高光才接近 1。
-* **光束**：沿 8 个方向步进 40 次，把亮度逐步扩散并衰减。这是亮度场上的传播积分，不是几何光线。
-* **漫反射**：4 个尺度的高斯，权重 `σ^-1.75`，核心近似高斯、尾部近似 `1/r^p`。
-* **衰减与大气光**：`atten = exp(-1.1·depth)`，远处叠 6% 的大气光，等效“黑位抬高、对比度下降”（空气透视，见 [docs/11](docs/11-perspective.md)）。
-* **AO**：`clip((near+0.02)/(far+0.02), 0.45, 1.0)^0.9`，小半径用导向滤波保住边界。
-* **光色**：光源像素的线性 RGB 均值，按亮度归一，供分通道使用。
-
-### 2. 自适应参数
+在降采样亮度 `Y` 上找局部凸起：
 
 ```python
-t        = clip(p50 / 0.60, 0, 1)                        # 0=夜景，1=高调
-cover    = clip(source_pct / 12, 0, 1)                   # 光源覆盖率
-gmax     = min((2.2 - 0.6*t) * 0.70 * (1 - 0.10*cover), 1.45)
-halo     = 0.16 - 0.06*t                                 # 泛光占比
-hr       = max(1, round(3 - 2*t))                        # 泛光半径
-base_lit = 0.78 - 0.16*t                                 # 受光基础权重
+prom = Y - gauss(Y, max(4, min(h,w)//18))
+cand = (prom > 0.030) & (Y >= max(p97, 0.45)) & (Y == max_filter(Y, ...))
 ```
 
-`cover` 是新增项：光源占画面越多，整张图越不需要再抬，`gmax` 自动收敛。`PEAK_SCALE = 0.70` 与 `GMAX_CAP = 1.45` 仍是硬约束——超过约 1.6 EV 时部分手机的高光会出现黑斑。
+按 `Y` 降序做非极大值抑制（半径 `max(3, min//40)`），最多 12 个源；每个源记录位置、半径、强度与颜色。太阳、灯、水面碎光在这里出现，亮边/网点也会产生伪源。
 
-### 3. 发光判据
+### 2. 漫反射与光束
 
 ```python
-illum = guided_filter(Y, gauss(Y, min(h, w)//25), r//2)   # 保边的低频光照
-lit   = smoothstep(p38(illum), p99(illum), illum)          # 被照到的整片
-peak  = Y / (gauss(Y, 25) + 1e-3)
-spark = smoothstep(1.45, 2.90, peak)                       # 点状高光
-area  = gauss(lit, min(h, w)//8)
-pen   = 0.55 * smoothstep(0.35, 0.85, area) * (1 - 0.7*spark)
-lit  *= 1 - pen                                            # 大片白墙/天空降权
-white = smoothstep(0.92, 1.0, Y) * (1 - pen)
-
-emis = base_lit*lit + 0.45*irradiance + 0.45*spark + 0.18*white + 0.10*amb
-emis = halo * gauss(emis, hr) + (1 - halo) * emis
+diffuse = Σ_k w_k * gauss(Y, base*2**k)      # 4 个尺度
+rays    = max 递推 8 方向 × 40 步            # F = max(F, 0.88*shift(F)*τ)
+field   = 0.68*diffuse + 0.32*rays
+field   = field*exp(-1.1*depth) + 0.06*(1-atten)*p90(Y)
+field  *= 0.25 + 0.75*Y                      # 暗部少给光
 ```
 
-`illum` 从纯高斯换成导向滤波（以 `Y` 自身为导向），灯光照到的整片会抬起，但物体边界不会被抹平。`irradiance` 与 `amb` 分别来自光场的辐照度与 AO。
+按 p99.5 归一成 `irradiance`；`depth` 由垂直位置与局部对比度代理，`ao` 由小半径导向滤波/大半径高斯得到。
 
-### 4. 分通道曝光
+### 3. 受光判据
 
 ```python
-lum   = max(0.2126R + 0.7152G + 0.0722B, 1e-4)
-tint  = clip((L_c / lum) ** 0.35, 0.85, 1.15)             # 表面色偏
-w_c   = tint * clip(clip(light_color, 0.25, 4) ** 0.6, 0.80, 1.25)
-w_c  /= BT.709 亮度(w_c)                                  # 保持总亮度不变
-expo  = gmax * emis * w_c
+illum = guided_filter(Y, gauss(Y, r), r//2)
+lit   = smoothstep(p38, p99, illum)          # 平坦图 span<=0.015 时 lit=0
+spark = smoothstep(1.45, 2.90, Y/(gauss(Y,25)+1e-3))
+lit  *= 1 - 0.55*smoothstep(0.35,0.85,gauss(lit, min//8))*(1-0.7*spark)
+irr   = smoothstep(0.35, 0.85, clip(irradiance,0,1))
+amb   = 0.10*env  仅当 irradiance.max()>1e-6
+white = smoothstep(0.92, 1.0, Y)
+emis  = 0.78*lit + 0.45*irr + 0.45*spark + 0.18*white + amb
 ```
 
-`w_c` 让暖光下的蓝通道多拿一点 headroom，`tint` 修正饱和色表面的单通道偏差；两者都做了限幅，避免把纯色物体推成霓虹。加权亮度被归一化，所以“整体亮多少”仍由 `gmax·emis` 决定。
+再加两项低频扩散：`0.10` 的大半径回弹（漫反射）与 `0.30` 的多尺度泛光（衍射），最后做小半径 `halo` 混合。
 
-### 5. 饱和与量化
+### 4. q 与自动峰值
 
 ```python
-em   = 1 - exp(-emis / p99.9(emis) * 1.6)   # 指数饱和，不硬截断
-em   = gauss(em, 2)
+q_base = (1-exp(-emis/p*1.6)) / (1-exp(-1.6))    # p = p99.9
+q      = clip(q_base + 0.35*spark + 0.30*rays, 0, 1)
 ```
 
-硬截断会在亮部造出“顶到 1.0 的平台”，平台边界就是肉眼可见的等值线光圈。指数饱和处处连续可导。
+普通光照不压缩，只在 `spark`（星光/涟漪）与 `rays`（光束）上额外加增益。峰值默认由画面中位亮度与光源覆盖决定：
+
+```python
+t = clip(p50/0.60, 0, 1); cover = clip(source_pct/12, 0, 1)
+gmax = (2.2 - 0.6*t) * 0.70 * (1 - 0.10*cover)
+peak = 203 * 2**gmax
+```
+
+显式传 `--peak-nits N` 时改为 `gmax = log2(N/203)`。
+
+### 5. 分通道与峰值钳位
+
+```python
+lum  = max(0.2126R + 0.7152G + 0.0722B, 1e-4)
+tint = clip((L_c / lum) ** 0.35, 0.85, 1.15)
+w_c  = tint * clip(clip(light_color, 0.25, 4) ** 0.6, 0.80, 1.25)
+w_c /= BT.709 亮度(w_c)
+expo = gmax * q * w_c
+expo *= min(1, gmax / max(expo))             # 任一分量不超过 gmax
+```
+
+### 6. 增益图量化
 
 增益图取两遍：第一遍按 tile 求每个通道的 `expo_max`，第二遍 `code = expo / expo_max * 255 + 三角抖动`。抖动在量化前加，打散大面积渐变上的马赫带。
 
@@ -182,6 +179,9 @@ python -m hdrgainmap photo.png -o out -q 90 --validate
 # 透明图合成到白底
 python -m hdrgainmap logo.png -o out --alpha-bg white
 
+# 固定目标峰值 1600 nits（默认自动）
+python -m hdrgainmap photo.png -o out --peak-nits 1600
+
 # 机器可读输出
 python -m hdrgainmap photo.png -o out --json --validate
 ```
@@ -216,18 +216,19 @@ python -m hdrgainmap photo.png -o out --json --validate
 | `-f, --formats` | 逗号分隔：`jpeg` `png` `heic10` `heic12` `avif` `jxl`，默认全部   |
 | `-q, --quality` | 有损编码质量 50–100，默认 100                                    |
 | `--dpi`         | 输出 DPI，默认沿用源图                                           |
+| `--peak-nits`   | PQ 目标峰值，100–10000，默认自动（由画面统计决定）                     |
 | `--alpha-bg`    | 透明图合成底色 `black`（默认）/ `white`                            |
 | `--validate`    | 生成后逐个产物跑合规校验，失败时退出码 1                                   |
 | `--debug`       | 额外落盘 `_emis.png`、`_gainmap.png`、`_gainmap_embedded.png` |
 | `-j, --jobs`    | 并行编码的格式数，同时作为各编码器线程数，默认 4                               |
-| `--gpu`         | `auto`（默认）/ `on` / `off`：光场模糊、PQ 与增益系数是否走 WebGPU        |
+| `--gpu`         | `auto`（默认）/ `on` / `off`：PQ 编码与 q 组装的逐元素数学是否走 WebGPU（光源分析始终 CPU） |
 | `--quiet`       | 不打印进度                                                   |
 | `--json`        | JSON 输出（路径 + 统计 + 校验报告）                                 |
 | `--version`     | 打印版本                                                    |
 
-参数作用范围：`-j` 让多个格式同时编码（`jxl` 与 `avif` 是子进程，`png` 的滤波按块并行）；`--gpu off` 可强制走 CPU（光场模糊与逐像素数学一起退回）；`-q` 只影响 JPEG/HEIC/AVIF，PNG 与 JXL 始终无损；`--dpi` 写入所有产物的元数据（JXL 写进容器 `Exif` box）；`--alpha-bg` 只对带 alpha 的源生效。`--transfer` 与 `--gain-fullres` 已移除：传递函数固定 PQ，增益图固定全分辨率。
+参数作用范围：`-j` 让多个格式同时编码（`jxl` 与 `avif` 是子进程，`png` 的滤波按块并行）；`--gpu off` 可强制走 CPU（PQ 编码与逐元素 q 组装一起退回）；`-q` 只影响 JPEG/HEIC/AVIF，PNG 与 JXL 始终无损；`--peak-nits` 同时改变 `gmax`、六种产物的峰值与 `stats.peak_nits_target`；`--dpi` 写入所有产物的元数据（JXL 写进容器 `Exif` box）；`--alpha-bg` 只对带 alpha 的源生效。`--transfer` 与 `--gain-fullres` 已移除：传递函数固定 PQ，增益图固定全分辨率。
 
-`--debug` 的三张图用途不同：`_emis.png` 是发光场（中间权重，不等于最终增益）；`_gainmap.png` 是标量增益的 log2 归一化可视化；`_gainmap_embedded.png` 是 Ultra HDR JPEG 里内嵌的那张 RGB 增益图（含抖动）。
+`--debug` 的三张图用途不同：`_emis.png` 是 q 场（0..1 的增益权重，不是最终增益）；`_gainmap.png` 是标量增益的 log2 归一化可视化；`_gainmap_embedded.png` 是 Ultra HDR JPEG 里内嵌的那张 RGB 增益图（含抖动）。
 
 ## Python API
 
@@ -239,6 +240,7 @@ res = build(
     "out",
     formats=("jpeg", "png", "heic12", "jxl"),
     quality=100,
+    peak_nits=None,     # None = 自动；也可给 100–10000
     alpha_bg=(0, 0, 0),
     log=print,          # 可选：进度回调
 )
@@ -250,15 +252,17 @@ print(res["stats"]["peak_nits"], res["stats"]["gmax_channels"])
 
 ```python
 {
-  "src": "photo.png", "dpi": 240.0, "gmax": 1.45,
-  "gmax_meta": 1.374893, "gmax_channels": [1.201138, 1.214826, 1.374893],
+  "src": "photo.png", "dpi": 240.0, "gmax": 1.478,
+  "gmax_meta": 1.478, "gmax_channels": [1.478, 1.478, 1.478],
+  "peak_nits_target": 565.5,
   "files": {"jpeg": "...", "png": "...", "heic12": "..."},
   "errors": {},
-  "stats": {"gain_mean": 1.212, "gain_max": 2.230, "untouched_pct": 48.7,
-            "gt2x_pct": 1.7, "peak_nits": 486.0, "base_reused": True},
-  "timings": {"load": 0.02, "gain": 1.23, "hdr": 0.25, "jxl": 0.79,
-              "jpeg": 0.01, "png": 0.91, "heic10": 0.90, "heic12": 2.30,
-              "avif": 2.36, "total": 4.37},
+  "stats": {"gain_mean": 1.3222, "gain_max": 2.7856, "untouched_pct": 37.666,
+            "gt2x_pct": 13.334, "peak_nits": 563.58, "peak_nits_target": 565.5,
+            "base_reused": True},
+  "timings": {"load": 0.04, "gain": 2.17, "hdr": 0.03, "gainmap": 0.13,
+              "png": 0.71, "heic10": 0.77, "heic12": 2.34, "avif": 2.63,
+              "jxl": 1.27, "total": 5.01},
   "ok": True,
 }
 ```
@@ -281,11 +285,12 @@ from hdrgainmap import gainmap, light, color, png16, heic10, avif
 
 rgb, im, meta = gainmap.prepare_image("photo.png")   # 方向/alpha/ICC 已归一
 y = gainmap.luma(rgb)
-scene = light.analyze(rgb, y)                        # 光源/光束/辐照度/AO/深度
-cfg = gainmap.adapt_params(rgb, y=y, scene=scene)
-_, emis = gainmap.emissive(rgb, cfg, y=y, scene=scene)
+scene = light.analyze(rgb, y)                        # 辐照度/AO/深度/光色/光束
+cfg = gainmap.adapt_params(rgb, y=y, scene=scene, peak_nits=None)
+_, q = gainmap.emissive(rgb, cfg, y=y, scene=scene)
 weights = gainmap.channel_weights(rgb, y=y, scene=scene)
-gain = gainmap.gain_of(gainmap.finalize(emis), cfg["gmax"])
+q = gainmap.finalize(q, spark=gainmap.spark_field(y), rays=scene.rays)
+gain = gainmap.gain_of(q, cfg["gmax"])
 ```
 
 需要 16bit PQ 码值时，走 pipeline 的分通道路径（保持内存可控）：
@@ -293,7 +298,7 @@ gain = gainmap.gain_of(gainmap.finalize(emis), cfg["gmax"])
 ```python
 from hdrgainmap.pipeline import _hdr_code
 
-q16 = _hdr_code(rgb, gainmap.finalize(emis), cfg["gmax"], weights, tile_rows=2048)
+q16 = _hdr_code(rgb, q, cfg["gmax"], weights, tile_rows=2048)
 ```
 
 24bit JXL 不经过 q16：先写 PFM（float32 码值），再交给 cjxl：
@@ -303,7 +308,7 @@ from pathlib import Path
 from hdrgainmap import jxl, pipeline
 
 pfm = Path("tmp.pfm")
-pipeline._write_pfm(rgb, gainmap.finalize(emis), cfg["gmax"], weights, pfm)
+pipeline._write_pfm(rgb, q, cfg["gmax"], weights, pfm)
 jxl.encode(pfm, "out.jxl")      # --override_bitdepth=24 -d 0
 pfm.unlink()
 ```
@@ -312,7 +317,7 @@ pfm.unlink()
 
 * **源像素按 sRGB 解释**；带 ICC 的源会先转到 sRGB（Display-P3、Adobe RGB、CMYK、LAB 都支持），转换失败则保留原样。EXIF 方向会先摆正，带 alpha 的图按 `--alpha-bg` 合成。
 * 线性化后**逐通道**乘增益，再转 **BT.2020**、按 **PQ（203 nits 参考白）** 编码。所有格式统一，不再有 HLG 分支。
-* **PNG** 写 `cICP = (9, 16, 0, 1)`（BT.2020 / PQ / RGB 矩阵 / 全范围），并写 `mDCV`（BT.2020、D65、1000/0.005 nits）与 `cLLI`（MaxCLL = MaxFALL = 实际峰值）。`matrix=0` 对 RGB 是正确的。
+* **PNG** 写 `cICP = (9, 16, 0, 1)`（BT.2020 / PQ / RGB 矩阵 / 全范围），并写 `mDCV`（BT.2020、D65、实际内容峰值与 0.005 nits）与 `cLLI`（MaxCLL = MaxFALL = 实际峰值）。`matrix=0` 对 RGB 是正确的。
 * **HEIC** 写 `nclx = (9, 16, 9)`；**matrix 必须是 9**（BT.2020 NCL）。不写会落成 6（BT.601），部分解码器按 601 反矩阵，颜色直接偏。
 * **AVIF** 的 ffmpeg muxer 不写色彩标签（一律 2/2），编码后改写 `nclx` 7 字节；DPI 通过补一个 Exif item 写入。12bit 4:4:4 失败时按 12/420 → 10/444 → 10/420 降级。
 * **JXL** 固定 24bit、PQ、BT.2020（`Rec2100PQ`）；cjxl 不读 PNG 的 PQ 标记，所以用 PFM 的 float32 传码值，再 `--override_bitdepth=24 -d 0` 无损编码，避免“16bit 重标 24bit”的伪位深。DPI 走容器 `Exif` box（`-x exif=`，TIFF 不带 `Exif\0\0`），并关掉 `--compress_boxes` 让 Exif 明文可读。
@@ -367,9 +372,10 @@ HDR_c       = (SDR_c + OffsetSDR) * 2 ** log2_gain_c - OffsetHDR
 
 实测（本机 6 核 CPU）：
 
-* **1600×669 示例图**：全流程 5.1s（4 路并行 + GPU；纯 CPU 5.4s，这个尺寸基本打平），其中 gain 2.4s、PQ 编码 0.03s；Ultra HDR 0.87MB、PNG 3.92MB、HEIC 0.40MB、AVIF 1.73MB、JXL 5.62MB；峰值 486 nits，gmax 三通道 1.20/1.21/1.38；
-* **重建精度**：从 Ultra HDR JPEG 解出的三通道增益，对比 PNG 母版，相对误差均值 1.3%、p95 4.2%，峰值 489 vs 486 nits；
-* **早期 70MP 测量**（供量级参考）：17.8MP 仅 Ultra HDR 约 45s；70.2MP 五种格式约 7.5 分钟（gain 181s、PNG 111s、AVIF 89s、HEIC 18s）；JXL 70.2MP 约 232s / 273MB，PFM 临时文件约 840MB。
+* **1600×669 示例图**（GPU，六格式）：全流程 5.0s，其中 gain 2.17s、增益图 0.13s、编码合计约 7.7s（多线程重叠）；Ultra HDR 1.01MB、PNG 4.07MB、HEIC 0.40MB、AVIF 1.74MB、JXL 5.82MB；峰值 564 nits（自动上限 566），gmax 三通道 1.478；
+* **4 路并行编码**：同图六种格式 5.0s，全部 `validate_file` 通过；
+* **重建精度**：从 Ultra HDR JPEG 解出的三通道增益，对比 PNG 母版，相对误差中位数约 1–2%，p95 约 5%；
+* **早期（0.3）70MP 测量**（仅供量级参考，光照模型已重写）：17.8MP 仅 Ultra HDR 约 45s；70.2MP 五种格式约 7.5 分钟；JXL 70.2MP 约 232s / 273MB，PFM 临时文件约 840MB。
 
 HDR 中间量按 `tile_rows=2048` 分块编码，避免整幅 `float32` 同时驻留；各产物原子写入（临时文件 + `os.replace`），中途失败不会留下半截文件。上亿像素时 PNG 会到 200MB 量级，请留足内存。
 
@@ -388,11 +394,11 @@ python -m hdrgainmap.validate out/x_hdr16_pq.png out/x_hdr10_pq.heic out/x_hdr12
 ## 测试
 
 ```bash
-python -m pytest              # 21 个通过，1 个跳过（缺 cjxl 时）
+python -m pytest              # 33 个通过；缺 cjxl 时相关用例跳过
 python tests/test_roundtrip.py  # 也可以直接跑脚本
 ```
 
-覆盖：PQ 编解码互逆、自适应参数随图变化、六种格式全量构建、24bit JXL 位深/色彩校验、PNG 两条解码路径逐像素一致、`cICP`/`mDCV`/`cLLI`、质量参数影响体积、EXIF 方向、alpha 合成、ICC→sRGB、分块 HDR 编码一致性、分通道权重的亮度守恒、大面积白墙降权、原子写入、JPEG 主图复用、API 参数校验、调试增益图（RGB、全分辨率）、ISO 三通道布局、Ultra HDR 重建与 PNG 的一致性。
+覆盖：PQ 编解码互逆、自动峰值与显式 `peak_nits`、`q` 语义（平坦图全 0）、暗底光点达到峰值、mDCV 跟随内容峰值、六种格式全量构建、24bit JXL 位深/色彩校验、PNG 两条解码路径逐像素一致、`cICP`/`mDCV`/`cLLI`、质量参数影响体积、EXIF 方向、alpha 合成、ICC→sRGB、分块 HDR 编码一致性、分通道权重与峰值钳位的 CPU/GPU 一致、原子写入、JPEG 主图复用、API 参数校验、调试增益图（RGB、全分辨率）、ISO 三通道布局、Ultra HDR 重建与 PNG 的一致性。共 33 项。
 
 ## 已知限制
 
@@ -402,15 +408,15 @@ python tests/test_roundtrip.py  # 也可以直接跑脚本
 * **HEIF 无 DPI 字段**：只能借 EXIF，WIC 认、第三方 App 未必认。
 * **HEIC/AVIF 的 SDR 回退取决于查看器**：文件里只有一张 HDR 图，没有独立 SDR 基图；部分安卓 16 设备会把 PQ 码值整体抬高，此时 SDR 观感会过曝，HDR 显示正常。
 * **只认 XMP 的解码器拿不到分通道增益**：XMP 只有单通道 `GainMapMax`，逐通道差异只在 ISO 段里。
-* **启发式模型有边界**：超大面积的平亮表面可能被压得偏暗；极暗图上的噪点可能被当成细碎高光；光场的“深度”是代理，不是真实 Z。
+* **启发式模型有边界**：亮边与网点可能被当成伪光源；碎光可能占满 12 个源名额，把真正的主光源挤出前 4；极暗图上的噪点可能被当成细碎高光；大平亮面会被压得偏暗；`depth` 是亮度代理，不是真实 Z；没有多次弹射，金属/玻璃的反射只能近似。
 * **AVIF 是普通 HDR AVIF**，不是带增益图的 tmap 封装；SDR 回退同样交给查看器。
 * **24bit JXL 的查看器支持有限**：Chrome/Firefox 新版可解码，Windows 照片与资源管理器未必认 24bit；DPI 在容器 `Exif` box 里，只有读 Exif 的工具才显示。
-* **GPU 覆盖逐像素与全分辨率模糊**：PQ 编码、增益系数、`emissive` 的盒滤波/导向滤波都在显卡上（6.2MP 时 gain 7.8s → 1.8s、PQ 4.0s → 0.12s），8bit 增益图逐字节相同、16bit 码值最多差 1 个 LSB；`light.analyze`（多尺度模糊 + 光线步进，长边固定 640px）仍在 CPU。6.2MP 全流程 38.0s → 23.5s，此时 AVIF 12bit 4:4:4 的约 20s 成为主要成本。
+* **GPU 覆盖 PQ 与 q 组装**：`gpufield.emissive` 的 smoothstep/仿射/乘法链与 PQ 编码在显卡上，8bit 增益图逐字节相同、16bit 码值最多差 1 个 LSB；`light.analyze`（光源检测、直接光、屏幕空间步进，长边固定 640px）始终在 CPU，因为它含分位数与逐源循环。
 * **显存不足会自己降级**：缓冲池按字节复用，默认上限 1GB（环境变量 `HDRGAINMAP_GPU_POOL_MB`）；阶段之间立即回收，超大图的逐元素管线用二维 dispatch；分配失败时自动退回 CPU 重算并提示一次。12960×5420 在 8GB 显存上 `--gpu auto` 可以跑完。
 
 ## 技术文档
 
-原理、标准、容器字节结构写在 [docs/](docs/README.md) 下，共十二篇：
+原理、标准、容器字节结构写在 [docs/](docs/README.md) 下，共十三篇：
 
 | #  | 文档                                            | 内容                             |
 | -- | --------------------------------------------- | ------------------------------ |
@@ -423,9 +429,10 @@ python tests/test_roundtrip.py  # 也可以直接跑脚本
 | 07 | [HEIC](docs/07-heic.md)                       | HEIF box、HEVC Main10/12、nclx   |
 | 08 | [AVIF](docs/08-avif.md)                       | AV1、12bit 4:4:4、字节修补           |
 | 09 | [JPEG XL](docs/09-jpeg-xl.md)                 | 24bit、PFM、cjxl                 |
-| 10 | [光与渲染](docs/10-light-and-rendering.md)        | 传播、反射、光追、GI、AO、光场实现            |
+| 10 | [光与渲染](docs/10-light-and-rendering.md)        | 传播、反射、光追、GI、AO、光照模型总览           |
 | 11 | [空间透视](docs/11-perspective.md)                | 线性透视、空气透视、深度线索                 |
 | 12 | [术语表](docs/12-glossary.md)                    | 中英术语、符号、单位                     |
+| 13 | [光照模拟](docs/13-light-simulation.md)          | 光源、漫反射、光束、AO、q、自动峰值、绝对亮度 |
 
 文档正文的引用都标在出现的位置（`[[n]](#rn)` → 文末条目），不再单独维护参考文献页。版本历史见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -435,20 +442,23 @@ python tests/test_roundtrip.py  # 也可以直接跑脚本
 hdr-gainmap/
 ├─ hdrgainmap/
 │  ├─ color.py      色彩空间与传递函数（sRGB / PQ / BT.2020）
-│  ├─ gainmap.py    读图归一、发光权重、分通道权重、增益
-│  ├─ light.py      光场分析（光源、光束、辐照度、AO、深度代理）
+│  ├─ gainmap.py    读图归一、q 组装、分通道权重、增益
+│  ├─ light.py      光照模拟（光源检测、漫反射、光束、AO、深度）
 │  ├─ png16.py      16bit PQ PNG 编解码（cICP / mDCV / cLLI）
 │  ├─ heic10.py     10/12bit HEIC 编解码（nclx 9/16/9）
 │  ├─ avif.py       12bit AVIF 编解码（ffmpeg/libaom，补 nclx 与 Exif DPI）
 │  ├─ jxl.py        24bit JPEG XL（PFM → cjxl）
 │  ├─ ultrahdr.py   Ultra HDR 封装/解析（MPF + XMP + ISO 三通道）
+│  ├─ gpufield.py   WebGPU 逐元素光场（smoothstep/仿射/乘法链）
+│  ├─ gpu.py        WebGPU PQ 编码与 expo 钳位
+│  ├─ lut.py        sRGB/PQ/BT.2020/exp2/tint 查找表
 │  ├─ validate.py   产物合规校验
 │  ├─ pipeline.py   一条龙构建
 │  └─ cli.py        命令行
 ├─ tests/
 │  ├─ test_roundtrip.py
 │  └─ test_units.py
-├─ docs/            技术文档 01–12 + images/ 示例图
+├─ docs/            技术文档 01–13 + images/ 示例图
 ├─ CHANGELOG.md     版本历史
 ├─ pyproject.toml
 ├─ LICENSE          MIT

@@ -1,8 +1,4 @@
-"""16bit PQ 的 HDR PNG：IHDR 16bit RGB + cICP(9,16,0,1) + mDCV/cLLI + pHYs。
-
-PNG 只有 8/16bit；16bit PQ 在 0–203 nits 约有 38055 个码值，精度足够。
-mDCV 描述 BT.2020 / 1000 nits 母版，cLLI 写实际峰值；缺 cICP 时查看器按 sRGB 解释。
-"""
+"""16bit PQ HDR PNG：IHDR + cICP + mDCV/cLLI + pHYs。"""
 from __future__ import annotations
 
 import struct
@@ -98,11 +94,12 @@ def encode(q16: np.ndarray, dpi: float = 240.0, software: str = "hdr-gainmap",
     """q16 (h,w,3) uint16 PQ 码值 → PNG 字节；jobs>1 时并行滤波。"""
     h, w, _ = q16.shape
     ppm = int(round(dpi / 0.0254))                       # 每米像素数
+    master_max = float(peak_nits) if peak_nits and peak_nits > 0 else _MDCV_MAX_NITS
     chunks = (b"\x89PNG\r\n\x1a\n"
               + _chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 16, 2, 0, 0, 0))
               + _chunk(b"cICP", bytes([9, 16, 0, 1]))
               + _chunk(b"mDCV", struct.pack(">8HII", *_MDCV_PRIMARIES,
-                                            int(round(_MDCV_MAX_NITS / 1e-4)),
+                                            int(round(master_max / 1e-4)),
                                             int(round(_MDCV_MIN_NITS / 1e-4))))
               + _chunk(b"tEXt", b"Software\x00" + software.encode("ascii"))
               + _chunk(b"pHYs", struct.pack(">IIB", ppm, ppm, 1)))

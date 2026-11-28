@@ -89,11 +89,11 @@ HDR          = (SDR + offset_sdr) × gain − offset_hdr
 设 `Y_sdr = 0.5`（线性），`pixel_gain = 2`，offset 取 1/64：
 
 ```text
-编码：log2(2) = 1.0；若 map_min=0、map_max=1.45，则 recovery = 1/1.45 = 0.6897
-      encoded = floor(0.6897 × 255 + 0.5) = 176
-解码：recovery = 176/255 = 0.6902；log_boost = 0.6902 × 1.45 = 1.0008
-      gain = 2^1.0008 = 2.0011
-      HDR = (0.5 + 0.015625) × 2.0011 − 0.015625 = 1.0162
+编码：log2(2) = 1.0；若 map_min=0、map_max=2.30，则 recovery = 1/2.30 = 0.4348
+      encoded = floor(0.4348 × 255 + 0.5) = 111
+解码：recovery = 111/255 = 0.4353；log_boost = 0.4353 × 2.30 = 1.0012
+      gain = 2^1.0012 = 2.0017
+      HDR = (0.5 + 0.015625) × 2.0017 − 0.015625 = 1.0165
 ```
 
 和直接 `0.5 × 2 = 1.0` 差 1.6%，这是 offset 和 8bit 量化共同造成的，肉眼不可见。offset 的影响在亮部可以忽略，在暗部才显著——这正是它想要的效果。
@@ -102,14 +102,14 @@ HDR          = (SDR + offset_sdr) × gain − offset_hdr
 
 两个理由。
 
-**第一，log2 让误差变成"比例误差"。** 8bit 把 `[map_min, map_max]` 均分 255 份，若 `gmax = 1.45`（即最大增益 2^1.45 ≈ 2.73），每份是：
+**第一，log2 让误差变成"比例误差"。** 8bit 把 `[map_min, map_max]` 均分 255 份，若 `gmax = 2.30`（即最大增益 2^2.30 ≈ 4.93），每份是：
 
 ```text
-1.45 / 255 = 0.005686 (log2)
-2^0.005686 = 1.00395  →  0.4% 的增益误差
+2.30 / 255 = 0.009020 (log2)
+2^0.009020 = 1.00627  →  0.63% 的增益误差
 ```
 
-0.4% 的亮度差远低于人眼阈值（约 1–2%），所以 8bit 足够。若用线性存 1–2.73，每份是 0.0068，看着也差不多；但增益范围到 10 以上时，线性存的暗部精度会迅速崩掉，log2 不会。
+0.63% 的亮度差低于人眼阈值（约 1–2%），所以 8bit 足够。若用线性存 1–4.93，每份是 0.0154，暗端相对误差约 1.5%；增益范围到 10 以上时，线性存的暗部精度会迅速崩掉，log2 不会。
 
 **第二，显示端的 gain 是乘在基图上的，误差不累积。** 增益图只影响"乘数"，基图的 8bit 量化误差仍然存在，但那是 SDR 图本来就有的，不是增益图引入的。
 
@@ -208,107 +208,82 @@ HEIF 系容器用 `tmap`（tone map）派生项承载增益图：一个 `tmap` i
 
 ## 7. 本项目的增益图怎么算
 
-算法拆成两段：`light.py` 先从亮度场估计光照结构（光源、光束、辐照度、环境光遮蔽、空气透视），`gainmap.py` 再把光照折成每个像素的"发光程度"，最后 `pipeline.py` 决定每条通道抬多少。`gmax` 的自适应也在 `light.adapt` 里，与光场共用一份统计。
+0.4.0 的路线分三步：`light.py` 在 640px 上估计低频照明场（光源、漫反射、光束、空气透视、AO），`gainmap.py` 把照明折成每个像素的增益权重 `q ∈ [0,1]`，`light.adapt` 按画面统计自动决定峰值 `peak_nits`，最后由 `pipeline.py` 把 `q` 变成每通道的 log2 曝光并编码 PQ。完整推导、参数表与失效模式见 [13](13-light-simulation.md)。
 
 ### 7.1 先算光场，再算增益
 
 ```text
-scene = light.analyze(rgb)          # 光源图、光线步进、辐照度、AO、深度代理
-cfg   = light.adapt(y, scene)       # gmax 与各阈值随画面自适应
-emis  = gainmap.emissive(rgb, cfg, scene)
-em    = finalize(emis)              # 指数饱和 + 小高斯
+Y       = luma(rgb)
+scene   = light.analyze(rgb, Y)      # irradiance/ao/depth/rays
+cfg     = light.adapt(Y, scene)      # 自动 gmax、peak_nits
+emis    = gainmap.emissive(rgb, cfg, Y, scene)
+q       = gainmap.finalize(emis, spark, rays)
 ```
 
-`emissive` 是五个判据的加权和：
+`emissive` 只用低频场，不做逐像素法线、可见性阴影或镜面叶瓣；这三者在二次元线稿上会把褶皱、发丝和描边误当几何，产生脏斑与硬黑块。
+
+### 7.2 照明场
+
+- 光源：`src = clip((Y - p97)/(max(Y) - p97), 0, 1) ** 1.4`。
+- 漫反射：4 尺度高斯，尺度 `max(6, min(h,w)·0.055)·2^k`，权重 `sig^-1.75`。
+- 光束：8 方向递推 `field = src + 0.88·shift(field)·τ`，40 步，`τ = 0.45 + 0.55Y`。
+- 混合：`0.68·diffuse + 0.32·rays`。
+- 空气透视：`exp(-1.1·depth)`，加 `0.06·(1-atten)·p90(Y)`，再按 p99.5 归一。
+
+### 7.3 增益权重 q
 
 ```text
-emis = base_lit·lit + base_irr·irr + base_spark·spark
-     + base_white·white + base_amb·amb
+base = clip(emis - 0.45·spark, 0, 1)
+qb   = (1 - exp(-base/p99.9·1.6)) / (1 - exp(-1.6))
+q    = clip(qb + 0.35·spark + 0.30·rays, 0, 1)
+q    = gauss(q, 2)
 ```
 
-* `lit`：大尺度"被照亮"判据。用导向滤波（guided filter）代替纯高斯，边缘不再糊到暗侧。
-* `irr`：`light.analyze` 的辐照度场——光源像素沿 8 个方向步进、按指数衰减扩散，再乘反射率与深度衰减。
-* `spark`：局部峰值 / 局部均值的比值，抓点状高光。
-* `white`：接近 1.0 的白，抓已经削顶的高光。
-* `amb`：环境光 × 环境光遮蔽，只在大片暗区补一点底，不参与"发光"判断。
+普通光照的完整动态范围进入 `qb`，不再额外压缩；只有 `spark`（星光、涟漪、硬高光）与 `rays`（光束）获得额外增益。平坦无光图 `emis=0` → `q=0`。
 
-`finalize` 做 `1 − exp(−emis / p99.9 × 1.6)` 再高斯模糊，把极值压回 1 附近。`p99.9` 而不是 `max`，是为了对噪点稳健。
+### 7.4 自动峰值
 
-`gmax` 的自适应多了一项"光源覆盖率"惩罚：
+不指定 `--peak-nits` 时：
 
 ```text
-t     = clip(p50 / 0.60, 0, 1)               # p50 = 亮度中位数
-cover = source_pct / 12                      # 判成光源的像素占比
-gmax  = min((2.2 − 0.6t) × 0.70 × (1 − 0.10·cover), 1.45)
+t      = clip(p50/0.60, 0, 1)
+cover  = clip(source_pct/12, 0, 1)
+gmax   = round((2.2 - 0.6t)·0.70·(1 - 0.10·cover), 3)
+peak   = round(203·2^gmax, 1)
 ```
 
-暗图 `t` 小 → `gmax` 接近 1.45；亮图 `t` 大 → 降到约 1.12。`cover` 越大（整张图都在发光），越要把上限压一点，避免"处处都亮"。这种"按画面自身统计调整映射"的做法，感知依据可参考 Chapiro 的自适应渲染模型[\[6\]](#r6)。
+| 图 | gmax | 峰值 |
+|---|---:|---:|
+| portrait 1000×1700 | 1.35 | 514 |
+| 4x portrait 4000×6800 | 1.35 | 515 |
+| 70MP 12960×5420 | 1.48 | 563 |
+| 搜图神器 5800×3066 | 1.43 | 531 |
+| 48298 1920×1080 | 1.45 | 553 |
+| 1687 1433×2000 | 1.11 | 437 |
 
-### 7.2 分通道：每条通道抬不同的量
+`--peak-nits N` 仍可作为手动上限；此时 `gmax = log2(N/203)`。
 
-整体亮度由 `emis` 决定，颜色则来自光源颜色 `scene.light_color`：
+### 7.5 分通道与峰值钳位
 
 ```text
-w_c   = clip(clip(light_color, 0.25, 4.0)^0.6, 0.80, 1.25)   # 通道权重
-w_c  /= (0.2126·w_R + 0.7152·w_G + 0.0722·w_B)                # 按亮度归一
-tint  = clip((lin / lum)^0.35, 0.85, 1.15)                    # 像素自身色相微调
-expo_c = gmax · emis · w_c · tint_c                           # 每通道 log2 增益
+w_c    = clip(light_color_c^0.6, 0.80, 1.25) / luma(light_color)
+tint_c = clip((lin_c/lum)^0.35, 0.85, 1.15)
+expo_c = gmax · q · w_c · tint_c
 ```
 
-`w_c` 只由光源颜色决定，`tint` 再按像素自身的饱和度微调：暖光下红通道多抬一点，冷光下蓝通道多抬一点。两者都按 BT.709 亮度归一，保证加权亮度仍然等于 `2^(gmax·emis)`——**分通道只改色相，不偷偷改整体亮度**。
+逐像素按最亮通道等比缩放，保证任一通道 `expo_c <= gmax`，然后 `hdr = to_bt2020(lin·2^expo)·203`、PQ 编码。实测峰值略低于 `203·2^gmax`（514 vs 516），来自 BT.2020 混合与 PQ 量化。
 
-### 7.3 存进 JPEG：两遍求每通道上限
+### 7.6 两遍 JPEG 增益图
 
-```text
-pass 1: expo_max_c = max over pixels( expo_c )        # 每通道各自的最大值
-pass 2: code_c = clamp(expo_c / expo_max_c, 0, 1) × 255 + dither
-        gm_px  = clamp(code_c, 0, 254)
-```
+第一遍求每通道 `expo_max = max(gmax·q·w_c·tint_c)`；第二遍 `code = clip(expo/expo_max, 0, 1)·255`，加固定种子抖动后 clip 到 254，写成 8bit RGB JPEG（q100、4:4:4）。XMP 里 `GainMapMax = max(expo_max)`，三通道布局写 `[expo_r_max, expo_g_max, expo_b_max]`。
 
-`expo_max` 三元组就是 ISO 元数据里的 `max0/max1/max2`，`gmax_meta = max(expo_max)` 写进 XMP。解码端拿 `recovery_c = code_c/255`，按 `2^(max_c·recovery_c)` 还原每通道增益——和编码端的 `expo_c` 逐通道对齐。
+### 7.7 GPU
 
-两遍扫描是为了避免把全分辨率 `expo` 三通道同时留在内存里（12.9MP 图约 150 MB/份）。每遍都按 `tile_rows=2048` 分块，PNG/HEIC/AVIF/JXL 走同一条 `_channel_terms`，只是不量化成 8bit。
+`gpufield.emissive` 只重算 `emissive` 的逐元素部分（smoothstep、guided、乘加），不做法线/阴影；`analyze` 始终在 CPU。`finalize` 在 CPU 上做，因为要回读分位数和 `spark/rays`。超大图（`Y.size > 20M`）在 1600px 上算 `q` 再放大，避免全分辨率判据占几 GB。
 
-### 7.4 实测数字
+### 7.8 实测
 
-以 1600×669 的样例（`docs/images/sample-source.jpg`）为例：
-
-| 指标                  | 值                        |
-| ------------------- | ------------------------ |
-| `gmax`              | 1.45                     |
-| 三通道 `expo_max`      | R 1.20 / G 1.21 / B 1.38 |
-| 峰值亮度                | 486 nits                 |
-| 增益 < 1.02 的像素（"没动"） | 48.7%                    |
-| 增益 > 2.0 的像素        | 1.7%                     |
-| JPEG 重建 vs PNG 母版   | 中位误差 1.3%，p95 4.2%       |
-| 六格式总耗时              | 4.5 s（4 路并行 + GPU）       |
-
-体积：Ultra HDR 0.87 MB、PNG16 3.92 MB、HEIC10/12 0.40 MB、AVIF 1.73 MB、JXL24 5.62 MB。
-
-"没动"只占一半，是因为这张样图本身是发光场景（水光、气泡、角色轮廓都在发光）；普通日景插画通常在 70% 以上。
-
-### 7.5 加速：GPU 与并行
-
-`expo_c` 与 PQ 编码是纯逐像素数学，适合搬到显卡：`hdrgainmap/gpu.py` 用 WebGPU 计算着色器实现 `srgb_to_linear → tint → 加权 → exp2 → BT.2020 → PQ`（幂运算全部查表），再按块回读 `uint16`；峰值用 `atomicMax` 在核内归约，省一次全图扫描。增益图的两遍扫描也走同一条着色器（输出 `f32` 与每通道最大值）。
-
-GPU 只改变"在哪儿算"，不改变公式。为了把两边对齐到码值，幂运算不再各算各的：`hdrgainmap/lut.py` 用 float64 建四张表（sRGB 解码 4096 段、tint 2048 段、exp2 4096 段、PQ 4096 段按 `(nits/10000)^(1/4)` 非均匀取点），CPU 与着色器都用同一段线性插值采样。CPU 侧顺带修正了一个旧误差：直接在 float32 里算 `x^m1` 再 `**78.84`，指数会放大舍入，PQ 端约 0.9 个 16bit 码值；查表反而更接近双精度真值。实测同图 CPU 与 GPU 的 16bit 码值最多差 1 个 LSB，且只有不到 1% 的像素差这 1 个。`--gpu off` 强制走 NumPy，缺 `wgpu` 时自动回退。
-
-格式编码按 `-j` 并行：`avif`/`jxl` 是子进程，`png` 的滤波按块并行，`heic`/`jpeg` 在各自线程。
-
-### 7.6 光场也上 GPU
-
-`emissive` 里最贵的不是逐像素公式，而是那十几个全分辨率模糊（`_gauss` 各 3 次盒滤波、导向滤波 4 次）。`hdrgainmap/gpufield.py` 把这一层整体搬到显卡：
-
-* **盒滤波**用扫描线前缀和：行内 Hillis–Steele 扫描 + 段间偏移，再按窗口相减；窗口越界处按复制边界补齐，与 `gainmap._box`（`np.pad(mode="edge")` + 两次 `cumsum`）同一语义。
-* **垂直方向**先转置再复用同一条行内路径，省一套内核；转置按 32×32 分块走共享内存。
-* **导向滤波**与逐元素算子（`smoothstep`、`a·(1−w·b)`、`1−e^(−a·w)`、`a/(b+eps)`）写成通用内核，五层判据在显存里串成一条链，只在算分位数（`p38/p99`、`p99.9`）时回读一次。
-* 中间结果留在显存，整条链共用一个 command encoder；回读前才提交，避免几百次驱动往返。
-
-精度上，模糊与 CPU 的差异在 1e-6 量级（绝对差，值域 0–1）。剩下的差主要出在两处：导向滤波的方差、spark 的分母。前者两边都改成居中式 E\[(x−μ)²]（原来是 E\[x²]−μ²，在 f32 里是两个大数相减，平坦区会丢有效数字），illum 的最大差从 1.5e-4 降到 3.9e-5；后者把 Y/(gauss(Y,25)+1e-4) 的下限抬到 1e-3，暗背景上单像素噪点不会被放大成"高光"。改完 `emis` 最大差 8.2e-4（p99 7.9e-6）；8bit 增益图两个后端最多差 1 个码值（约 0.3% 的像素），PNG 16bit 只有不到 1% 的像素差 1 个 LSB。实测 3840×1605：`emissive` 从 6.8 s 降到 0.47 s，`finalize` 从 0.94 s 降到 0.06 s；整条流水线 38.0 s → 23.5 s（`gain` 7.8 → 1.8 s）。1600×669 这种小图两边基本打平（4.5 s 对 4.8 s，首次调用要编译管线），所以默认 `--gpu auto` 在 2MP 以上收益最稳。`light.analyze`（多尺度模糊 + 光线步进）仍在 CPU，长边固定 640px，成本与图像大小基本无关。
-
-显存与内存上，`gpufield` 用按字节数复用的缓冲池，默认上限 1GB（`HDRGAINMAP_GPU_POOL_MB`）；`_sync()` 在两个阶段之间把待回收的缓冲立刻还池，盒滤波也在水平/垂直两步之间同步，峰值只剩"输入 + 一份临时图"，不再把整条链的十几张全幅 f32 留到批次结束。逐元素管线用二维 dispatch（`gid.x + gid.y·65535`），不受单维 65535 组的限制。光场或 PQ 编码抛出显存类异常时，`gpu.disable()` / `gpufield.disable()` 记下原因并切回 CPU 重算，只提示一次，不让整张图失败。
-
-另外 `light.Scene.release()` 在判据算完后释放 `y/irradiance/ao/depth` 四张全分辨率场（70MP 约 1.1GB），增益统计也改成按带计算，不再为几个数字多留一张全幅 f32。实测 12960×5420 在 8GB RTX 4060 Laptop 上 `--gpu auto` 可以跑完。
+portrait 1000×1700：gmax 1.35、峰值 514、均值 1.47×、最大 2.54×；4x 4000×6800：1.35/515/1.47×/2.54×；70MP：1.48/563/1.34×/2.79×；搜图神器：1.43/531/1.32×/2.69×；48298：1.45/553/1.40×/2.73×；1687：1.11/437/1.33×/2.15×。
 
 ## 8. 增益图 vs 色调映射
 

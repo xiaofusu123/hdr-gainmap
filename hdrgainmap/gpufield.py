@@ -1,8 +1,4 @@
-"""GPU 光场：可分离均值模糊、导向滤波与逐元素算子。
-
-与 ``gainmap._box`` 同定义（边界复制、f32）。模糊走扫描线前缀和：行内
-Hillis–Steele + 段偏移，再按窗口差分；垂直方向先转置，复用同一条路径。
-"""
+"""GPU 光场：可分离模糊、导向滤波与逐元素算子。"""
 from __future__ import annotations
 
 import contextlib
@@ -297,11 +293,7 @@ def _flush_defer(st) -> None:
 
 
 def _sync():
-    """回读之前先把在途命令提交掉，再开一个新的批。
-
-    顺带把已归还的缓冲放回池——否则整条管线几十张全幅缓冲会一直
-    驻留到 ``batch()`` 结束，大图在 8GB 卡上必然 OOM。
-    """
+    """提交在途命令并回收缓冲，避免大图累积占满显存。"""
     if not _ENC:
         return
     st = _init()
@@ -579,7 +571,11 @@ def emissive(y: np.ndarray, cfg: dict, irr: np.ndarray, ao: np.ndarray):
         _sync()
         lo, hi = np.percentile(_down(illum, (h, w)), [38, 99])
 
-        lit = _elem(1, illum, e0=lo, e1=max(hi, lo + 1e-3), lo=0.0, hi=1.0)
+        # 平坦画面 lit 必须为 0（与 CPU 的 span 判断一致）
+        if float(hi - lo) > 0.015:
+            lit = _elem(1, illum, e0=lo, e1=hi, lo=0.0, hi=1.0)
+        else:
+            lit = _elem(1, illum, e0=2.0, e1=3.0, lo=0.0, hi=1.0)
         gp = _gauss_buf(yb, w, h, int(cfg["pr"]))
         peak = _elem(4, yb, gp, w0=1e-3, lo=0.0, hi=1e6)
         spark = _elem(1, peak, e0=cfg["p0"], e1=cfg["p1"], lo=0.0, hi=1.0)
@@ -602,10 +598,24 @@ def emissive(y: np.ndarray, cfg: dict, irr: np.ndarray, ao: np.ndarray):
 
         wb = _elem(1, yb, e0=0.92, e1=1.0, lo=0.0, hi=1.0)
         white = _elem(2, wb, pen, w0=1.0, lo=0.0, hi=1.0)
+        has_light = float(np.max(np.asarray(irr, dtype=np.float32))) > 1e-6
+        w_amb = cfg["base_amb"] if has_light else 0.0
         emis = _elem(0, lit2, irr_b, spark, white, env,
                      w0=cfg["base_lit"], w1=cfg["base_irr"], w2=cfg["base_spark"],
-                     w3=cfg["base_white"], w4=cfg["base_amb"], lo=-1e9, hi=1e9)
-        tmp += [wb, white]
+                     w3=cfg["base_white"], w4=w_amb, lo=-1e9, hi=1e9)
+
+        # 大半径漫反射 + 多尺度高光衍射晕，与 CPU emissive 同步
+        soft_src = _elem(0, lit2, irr_b, w0=0.55, w1=0.45, lo=0.0, hi=1.0)
+        soft = _gauss_buf(soft_src, w, h, max(6, min(h, w) // 36))
+        r_glow = max(4, min(h, w) // 60)
+        g1 = _gauss_buf(spark, w, h, r_glow)
+        g2 = _gauss_buf(spark, w, h, r_glow * 3)
+        g3 = _gauss_buf(spark, w, h, min(r_glow * 8, max(1, min(h, w) // 4)))
+        glow = _elem(0, g1, g2, g3, w0=0.55, w1=0.30, w2=0.15, lo=0.0, hi=1.0)
+        emis = _elem(0, emis, soft, glow, w0=1.0, w1=cfg["base_bounce"],
+                     w2=cfg["base_glow"], lo=-1e9, hi=1e9)
+        tmp += [wb, white, soft_src, soft, g1, g2, g3, glow]
+
         hb = _gauss_buf(emis, w, h, int(cfg["hr"]))
         emis2 = _elem(0, hb, emis, w0=cfg["halo"], w1=1.0 - cfg["halo"],
                       lo=0.0, hi=1.0)
@@ -619,16 +629,20 @@ def emissive(y: np.ndarray, cfg: dict, irr: np.ndarray, ao: np.ndarray):
 
 
 def finalize(emis: np.ndarray) -> np.ndarray:
-    """指数饱和 + 小高斯，对应 ``gainmap.finalize``。"""
+    """旧版饱和曲线并归一到 q_max=1，对应 ``gainmap.finalize``。"""
     emis = np.asarray(emis, dtype=np.float32)
     h, w = emis.shape
-    p = float(np.percentile(emis, 99.9)) or 1.0
+    p = float(np.percentile(emis, 99.9))
+    if p <= 1e-6:
+        return np.zeros_like(emis)
+    norm = 1.0 / (1.0 - float(np.exp(-1.6)))
     with batch():
         b = _up(emis)
-        sat = _elem(3, b, w0=1.6 / max(p, 1e-6), lo=0.0, hi=1.0)
-        g = _gauss_buf(sat, w, h, 2)
+        q = _elem(3, b, w0=1.6 / max(p, 1e-6), lo=0.0, hi=1.0)
+        q = _elem(9, q, w0=norm, w1=0.0, lo=0.0, hi=1.0)
+        g = _gauss_buf(q, w, h, 2)
         _sync()
         out = _down(g, (h, w))
-        for buf in (b, sat, g):
+        for buf in (b, q, g):
             _put(buf)
     return out

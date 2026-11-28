@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -39,20 +40,27 @@ def test_pq_roundtrip() -> None:
 
 
 def test_adaptive_params() -> None:
-    """自适应：阈值跟着这张图的亮度分位走，不是固定常数。"""
+    """峰值目标决定 gmax；无光场景 gmax 不随中位亮度漂移。"""
+    import math
+
     dark = np.zeros((64, 64, 3), np.float32)
     dark[20:40, 20:40] = 0.98                    # 暗底 + 一小块高光
-    bright = np.full((64, 64, 3), 0.85, np.float32)   # 整片都亮
+    bright = np.full((64, 64, 3), 0.85, np.float32)   # 整片都亮，但没有光源
     a = gainmap.adapt_params(dark)
     b = gainmap.adapt_params(bright)
-    assert a["gmax"] > b["gmax"] > 1.0, (a["gmax"], b["gmax"])
-    assert 1 <= a["hr"] <= 3 and 1 <= b["hr"] <= 3, (a["hr"], b["hr"])
-    assert a["hr"] >= b["hr"], (a["hr"], b["hr"])        # 暗场景泛光半径更大
-    # 曝光越低，受光区域的基础权重越高（高调图本来就亮，少抬）
-    for rgb, cfg in ((dark, a), (bright, b)):
-        t = float(np.clip(float(np.percentile(gainmap.luma(rgb), 50)) / 0.60, 0, 1))
-        assert abs(cfg["base_lit"] - round(0.78 - 0.16 * t, 3)) < 1e-6
-        assert cfg["base_lit"] >= 0.60
+    # 不传峰值：按画面自动；暗图（中位低）比整片亮的图 gmax 更高
+    assert 1.0 < b["gmax"] < a["gmax"] < 1.8, (a["gmax"], b["gmax"])
+    assert abs(a["peak_nits"] - 203.0 * 2 ** a["gmax"]) < 0.2
+    assert a["sdr_white"] == 203.0
+    c = gainmap.adapt_params(dark, peak_nits=1000.0)
+    assert abs(c["gmax"] - math.log2(1000.0 / 203.0)) < 0.02
+    assert c["peak_nits"] == 1000.0
+    _, ea = gainmap.emissive(dark, a)
+    _, eb = gainmap.emissive(bright, b)
+    qa = gainmap.finalize(ea)
+    qb = gainmap.finalize(eb)
+    assert float(qa.max()) > 0.99, float(qa.max())
+    assert float(qb.max()) < 1e-6, float(qb.max())
 
 
 def test_build_all_formats(tmp_path: Path) -> None:
@@ -112,8 +120,10 @@ def test_build_all_formats(tmp_path: Path) -> None:
         assert avif.decode(ab).shape[:2] == (128, 256)
         print("AVIF 12bit OK", len(ab), "B")
 
-    # 增益只落在光点上
-    assert 0.5 < res["stats"]["untouched_pct"] <= 100.0, res["stats"]
+    # 二次元风格：整体抬底、峰值自动、只有少量星光/涟漪超过 2×
+    assert res["stats"]["gain_mean"] < 2.0, res["stats"]
+    assert res["stats"]["gain_max"] > 1.5, res["stats"]
+    assert res["stats"]["gt2x_pct"] < 25.0, res["stats"]
     assert res["stats"]["peak_nits"] > 300, res["stats"]
     assert res["timings"]["total"] > 0
 
@@ -129,6 +139,16 @@ def test_png_cicp_pq(tmp_path: Path) -> None:
     assert idx > 0 and blob[idx + 4:idx + 8] == bytes([9, 16, 0, 1])
     assert blob.find(b"mDCV") > 0 and blob.find(b"cLLI") > 0
     assert validate.validate_file(res["files"]["png"]).ok
+
+
+def test_png_mdcv_tracks_peak() -> None:
+    """mDCV 的母版峰值应跟随 peak_nits，而不是固定 1000。"""
+    q = np.full((8, 8, 3), 30000, dtype=np.uint16)
+    blob = png16.encode(q, peak_nits=1600.0)
+    idx = blob.find(b"mDCV")
+    assert idx > 0
+    master_max = struct.unpack(">I", blob[idx + 4 + 16:idx + 4 + 20])[0]
+    assert abs(master_max * 1e-4 - 1600.0) < 0.01
 
 
 def test_quality_control(tmp_path: Path) -> None:
