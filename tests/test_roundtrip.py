@@ -97,6 +97,7 @@ def test_build_all_formats(tmp_path: Path) -> None:
         arr, meta = heic10.decode(Path(files[kind]).read_bytes())
         nclx = {k: getattr(v, "value", v) for k, v in meta["nclx"].items()}
         assert meta["bit_depth"] == bits, meta
+        assert meta["chroma"] == 444, meta          # 4:4:4：Rext profile，不降采样
         assert nclx["transfer_characteristics"] == 16, nclx
         assert nclx["color_primaries"] == 9, nclx
         assert nclx["matrix_coefficients"] == 9, nclx

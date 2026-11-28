@@ -49,18 +49,19 @@ colr
 
 ### 2.2 编码参数
 
-* **Main10**：10bit，4:2:0，主流[\[2\]](#r2)。项目输出 `heic10`。
-* **Main12**：12bit，4:2:0，高动态余量。项目输出 `heic12`。
+* **Main10**：10bit，基准 profile 是 4:2:0，主流[\[2\]](#r2)。项目输出 `heic10`。
+* **Main12**：12bit，基准 profile 也是 4:2:0，高动态余量。项目输出 `heic12`。
+* **Rext（Range Extensions）**：要做 4:4:4 或 4:2:2 就得走这个 profile。x265 支持，但硬件解码器覆盖差。
 * **hvc1 vs hev1**：`hvc1` 把参数集（VPS/SPS/PPS）放在 `hvcC` 里，`hev1` 放在码流内。HEIC 一般用 `hvc1`，兼容性更好。
 
-本项目用 pillow-heif 的 `SAVE_HDR_TO_12_BIT`[\[5\]](#r5)，由它生成 HEVC 码流；容器层只做两件事：**改 nclx**、**补 DPI**。
+本项目用 pillow-heif 的 `SAVE_HDR_TO_12_BIT`[\[5\]](#r5) 与 `enc_params={"chroma": "444"}` 生成 HEVC 码流（实测 10/12bit 都落成 `yuv444p10le` / `yuv444p12le`，profile=Rext）；容器层只做两件事：**改 nclx**、**补 DPI**。`SAVE_HDR_TO_12_BIT` 是进程级全局量，并行编码时用锁串行化，否则 `heic10` 可能被写成 12bit。
 
 ## 3. 为什么 HEIC 适合 HDR
 
 * **10/12bit**：暗部码值比 8bit 密 4–16 倍，PQ 编码后 banding 少。
-* **4:2:0**：色度减半，体积小；HDR 主要靠亮度，色度损失可接受。
+* **4:4:4**：色度不降采样。HEVC 基准 profile 只到 4:2:0，4:4:4 需要 Rext，体积比 4:2:0 约 +15%，换来锐利彩色边缘。
 * **HEVC 效率**：同质量下约为 JPEG 的一半。
-* **元数据完整**：能带 ICC、Exif、XMP、tmap（本项目的 HEIC 没写 tmap）。
+* **元数据完整**：能带 ICC、Exif、XMP，也能按 ISO 21496-1 走 `tmap` 派生项携带增益图。本项目**没写 tmap**：`tmap` 要求主图是 8bit SDR，HDR 由"8bit 基图 + 8bit 增益图"重建；而这里主图是 12bit PQ，精度明显更高。为兼容而把画质降到 8+8bit 不划算，所以 HEIC 保持 12bit PQ 直出（见 [04](04-gain-map.md) 的载体对照）。
 
 代价：**没有独立的 SDR 基图**。JPEG Ultra HDR 是"8bit 基图 + 增益图"，老设备看基图；HEIC 是"一张 10bit HDR 图"，SDR 回退靠查看器 tone mapping。不同查看器的回退差异很大，这是 HEIC 在混合设备环境里的最大问题。
 
@@ -72,13 +73,13 @@ colr
 
 ```text
 RGB float → 线性 × exp2(expo) → ×203 nits → BT.2020 → PQ → 16bit
-→ pillow-heif save(..., bits=10 或 12)
+→ pillow-heif save(..., SAVE_HDR_TO_12_BIT=bits==12, enc_params={"chroma": "444"})
 → 读回字节，定位 colr box，把 nclx 改成 (9, 16, 9, 1)
 → 插入 Exif（DPI 282/283/296）
 → 原子写 {stem}_hdr{bits}_pq.heic
 ```
 
-为什么不用 pillow-heif 自带的色彩参数？因为它写出的 `nclx` 不总是我们想要的组合（有时 matrix 缺失或写成 6），而改 4 个字节比重新编码便宜得多。
+为什么不用 pillow-heif 自带的色彩参数？因为它写出的 `nclx` 不总是我们想要的组合（有时 matrix 缺失或写成 6），而改 4 个字节比重新编码便宜得多。色度采样则必须交给编码器：`enc_params={"chroma": "444"}` 让 x265 走 Rext，这是容器层改不了的。
 
 ### 4.2 DPI
 

@@ -54,8 +54,8 @@ g_c     = 2 ** (gmax · em · w_c · tint_c)
 | -------- | ------------------------------------------------------------ | --------------------------------- |
 | `jpeg`   | 8bit sRGB 主图 + 8bit RGB 增益图，MPF + XMP `hdrgm` + ISO 三通道 141B | Ultra HDR，后缀 `.jpeg`              |
 | `png`    | 16bit RGB + PQ（`cICP 9/16/0/1`）+ `mDCV` + `cLLI`             | 无损母版、后期交换                         |
-| `heic10` | 10bit HEVC Main10（`nclx 9/16/9`）                             | 兼容性最好（Windows / macOS / iOS / 安卓） |
-| `heic12` | 12bit HEVC Main12（`nclx 9/16/9`）                             | 色深最高，需解码端支持                       |
+| `heic10` | 10bit HEVC Main10 4:4:4（`nclx 9/16/9`）                       | 兼容性最好（Windows / macOS / iOS / 安卓） |
+| `heic12` | 12bit HEVC Main12 4:4:4（`nclx 9/16/9`）                       | 色深最高，需解码端支持                       |
 | `avif`   | 12bit AV1 4:4:4（`nclx 9/16/9`，失败自动降级）                        | 体积小，网页 / 分享                       |
 | `jxl`    | 24bit JPEG XL，PQ + BT.2020（`--override_bitdepth=24`）         | 高位深无损母版，需 cjxl                    |
 
@@ -257,7 +257,7 @@ print(res["stats"]["peak_nits"], res["stats"]["gmax_channels"])
   "stats": {"gain_mean": 1.212, "gain_max": 2.230, "untouched_pct": 48.7,
             "gt2x_pct": 1.7, "peak_nits": 486.0, "base_reused": True},
   "timings": {"load": 0.02, "gain": 1.23, "hdr": 0.25, "jxl": 0.79,
-              "jpeg": 0.45, "png": 0.76, "heic10": 0.99, "heic12": 0.97,
+              "jpeg": 0.01, "png": 0.91, "heic10": 0.90, "heic12": 2.30,
               "avif": 2.36, "total": 4.37},
   "ok": True,
 }
@@ -361,12 +361,13 @@ HDR_c       = (SDR_c + OffsetSDR) * 2 ** log2_gain_c - OffsetHDR
 * JPEG 质量 100、4:4:4 无色度抽样；增益图也是 4:4:4、全分辨率；
 * HEIC / AVIF 质量 100（AVIF 的 AV1 `crf = (100-q)*0.63`，100 → crf 0）；
 * AVIF 优先 4:4:4，插画色边锐利，4:2:0 会把彩色高光糊掉；
+* HEIC 也强制 4:4:4（`enc_params={"chroma": "444"}`，落成 HEVC Rext），体积约 +15%；
 * PNG 无损，zlib level 9，带 `mDCV`/`cLLI`；
 * JXL 24bit 无损（`-d 0 -e 7 --override_bitdepth=24`）。
 
 实测（本机 6 核 CPU）：
 
-* **1600×669 示例图**：全流程 4.5s（4 路并行 + GPU；纯 CPU 4.8s，这个尺寸基本打平），其中 gain 1.8s、PQ 编码 0.02s；Ultra HDR 0.87MB、PNG 3.92MB、HEIC 0.36MB、AVIF 1.73MB、JXL 5.62MB；峰值 486 nits，gmax 三通道 1.20/1.21/1.38；
+* **1600×669 示例图**：全流程 5.1s（4 路并行 + GPU；纯 CPU 5.4s，这个尺寸基本打平），其中 gain 2.4s、PQ 编码 0.03s；Ultra HDR 0.87MB、PNG 3.92MB、HEIC 0.40MB、AVIF 1.73MB、JXL 5.62MB；峰值 486 nits，gmax 三通道 1.20/1.21/1.38；
 * **重建精度**：从 Ultra HDR JPEG 解出的三通道增益，对比 PNG 母版，相对误差均值 1.3%、p95 4.2%，峰值 489 vs 486 nits；
 * **早期 70MP 测量**（供量级参考）：17.8MP 仅 Ultra HDR 约 45s；70.2MP 五种格式约 7.5 分钟（gain 181s、PNG 111s、AVIF 89s、HEIC 18s）；JXL 70.2MP 约 232s / 273MB，PFM 临时文件约 840MB。
 
@@ -395,7 +396,7 @@ python tests/test_roundtrip.py  # 也可以直接跑脚本
 
 ## 已知限制
 
-* **HEIC 12bit 解码端窄**：Windows 自带 HEVC 扩展只有 Main10，Main12 报 `0xC00D3E8C`；需要第三方解码器。
+* **HEIC 12bit 解码端窄**：Windows 自带 HEVC 扩展只有 Main10，Main12 报 `0xC00D3E8C`；4:4:4 又走 Rext profile，硬件解码器覆盖更窄，需要第三方解码器。
 * **12bit AVIF**：Chromium 系与 Firefox 软件解码可显示；Windows 照片 App 需 AV1 扩展。
 * **PQ 直传在 SDR 环境下必然发灰**：SDR 白（203 nits）只占码值约 0.58，没有 HDR 渲染链路时它就是灰的。
 * **HEIF 无 DPI 字段**：只能借 EXIF，WIC 认、第三方 App 未必认。

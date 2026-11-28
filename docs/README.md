@@ -31,11 +31,13 @@
 | ---------------- | -------------------------- | ---------------------- | ----- | ---------------------------------- | ---------------- | --------------- |
 | JPEG + Ultra HDR | [05](05-jpeg-ultra-hdr.md) | 8bit 基图 + 8bit RGB 增益图 | 4:4:4 | 增益图 + MPF + XMP + ISO（三通道 141B）    | 基图直接可看           | 0.87MB          |
 | PNG              | [06](06-png.md)            | 16bit                  | 4:4:4 | cICP(9/16/0/1) + mDCV/cLLI + PQ 码值 | 查看器自行解释（多按 sRGB） | 3.92MB          |
-| HEIC 10/12       | [07](07-heic.md)           | 10/12bit               | 4:2:0 | HEVC Main10/12 + nclx(9/16/9)      | 查看器 tone mapping | 0.36MB          |
+| HEIC 10/12       | [07](07-heic.md)           | 10/12bit               | 4:4:4 | HEVC Rext + nclx(9/16/9)           | 查看器 tone mapping | 0.40MB          |
 | AVIF             | [08](08-avif.md)           | 12bit                  | 4:4:4 | AV1 + nclx(9/16/9)                 | 查看器 tone mapping | 1.73MB          |
 | JPEG XL          | [09](09-jpeg-xl.md)        | 24bit                  | 4:4:4 | 码流内 cICP（Rec2100PQ）                | 查看器自行解释          | 5.62MB          |
 
 一句话取舍：**要兼容选 JPEG，要无损存档选 PNG，要苹果生态选 HEIC，要网页选 AVIF，要极限位深/验证选 JXL。**
+
+增益图只有 JPEG（Ultra HDR）带；HEIC/AVIF 的 `tmap` 标准做法要求主图退回 8bit SDR，与 12bit PQ 的画质冲突，故不采用；PNG/JXL 标准里没有增益图机制。详见 [04 第 6.3 节](04-gain-map.md)。
 
 ## 三条阅读路径
 

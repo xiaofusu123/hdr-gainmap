@@ -54,8 +54,8 @@ All six outputs share the same `em` and the same set of `gmax_c`; only the conta
 | -------- | ---------------------------------------------------------------------- | -------------------------------------- |
 | `jpeg`   | 8-bit sRGB base + 8-bit RGB gain map, MPF + XMP `hdrgm` + 141-byte ISO | Ultra HDR, suffix `.jpeg`              |
 | `png`    | 16-bit RGB + PQ (`cICP 9/16/0/1`) + `mDCV` + `cLLI`                    | lossless master, post-production       |
-| `heic10` | 10-bit HEVC Main10 (`nclx 9/16/9`)                                     | widest support (Win/macOS/iOS/Android) |
-| `heic12` | 12-bit HEVC Main12 (`nclx 9/16/9`)                                     | highest depth, needs decoder support   |
+| `heic10` | 10-bit HEVC Main10 4:4:4 (`nclx 9/16/9`)                               | widest support (Win/macOS/iOS/Android) |
+| `heic12` | 12-bit HEVC Main12 4:4:4 (`nclx 9/16/9`)                               | highest depth, needs decoder support   |
 | `avif`   | 12-bit AV1 4:4:4 (`nclx 9/16/9`, auto-fallback)                        | small files, web / sharing             |
 | `jxl`    | 24-bit JPEG XL, PQ + BT.2020 (`--override_bitdepth=24`)                | deep lossless master, needs cjxl       |
 
@@ -255,7 +255,7 @@ print(res["stats"]["peak_nits"], res["stats"]["gmax_channels"])
   "stats": {"gain_mean": 1.212, "gain_max": 2.230, "untouched_pct": 48.7,
             "gt2x_pct": 1.7, "peak_nits": 486.0, "base_reused": True},
   "timings": {"load": 0.02, "gain": 1.23, "hdr": 0.25, "jxl": 0.79,
-              "jpeg": 0.45, "png": 0.76, "heic10": 0.99, "heic12": 0.97,
+              "jpeg": 0.01, "png": 0.91, "heic10": 0.90, "heic12": 2.30,
               "avif": 2.36, "total": 4.37},
   "ok": True,
 }
@@ -359,12 +359,13 @@ Quality-first defaults:
 * JPEG quality 100, 4:4:4, including the gain map at full resolution;
 * HEIC / AVIF quality 100 (AVIF `crf = (100-q)*0.63`, so 100 → crf 0);
 * AVIF prefers 4:4:4 — 4:2:0 smears coloured highlights on line art;
+* HEIC is forced to 4:4:4 as well (`enc_params={"chroma": "444"}`, HEVC Rext), about +15% in size;
 * PNG lossless, zlib level 9, with `mDCV`/`cLLI`;
 * JXL 24-bit lossless (`-d 0 -e 7 --override_bitdepth=24`).
 
 Measured (6-core CPU):
 
-* **1600×669 example**: 4.5 s end to end (4-way parallel + GPU; 4.8 s on CPU — about level at this size), gain 1.8 s and PQ encoding 0.02 s; Ultra HDR 0.87 MB, PNG 3.92 MB, HEIC 0.36 MB, AVIF 1.73 MB, JXL 5.62 MB; peak 486 nits; per-channel gmax 1.20 / 1.21 / 1.38;
+* **1600×669 example**: 5.1 s end to end (4-way parallel + GPU; 5.4 s on CPU — about level at this size), gain 2.4 s and PQ encoding 0.03 s; Ultra HDR 0.87 MB, PNG 3.92 MB, HEIC 0.40 MB, AVIF 1.73 MB, JXL 5.62 MB; peak 486 nits; per-channel gmax 1.20 / 1.21 / 1.38;
 * **Reconstruction**: gains decoded from the Ultra HDR JPEG versus the PNG master show 1.3% mean relative error, 4.2% p95, peak 489 vs 486 nits;
 * **earlier 70 MP measurements** (order of magnitude only): 17.8 MP Ultra HDR alone ≈ 45 s; 70.2 MP five formats ≈ 7.5 min (gain 181 s, PNG 111 s, AVIF 89 s, HEIC 18 s); 70.2 MP JXL ≈ 232 s / 273 MB with an ≈ 840 MB temporary PFM.
 
@@ -393,7 +394,7 @@ Coverage: PQ round-trip, adaptive parameters, all six formats, 24-bit JXL depth/
 
 ## Known limitations
 
-* **12-bit HEIC is niche**: the Windows HEVC extension only ships Main10; Main12 fails with `0xC00D3E8C` and needs a third-party decoder.
+* **12-bit HEIC is niche**: the Windows HEVC extension only ships Main10; Main12 fails with `0xC00D3E8C`; 4:4:4 also uses the Rext profile, which fewer hardware decoders cover, so a third-party decoder is needed.
 * **12-bit AVIF**: Chromium and Firefox software-decode it; Windows Photos needs the AV1 extension.
 * **PQ in an SDR pipeline looks grey** by construction: SDR white (203 nits) is only \~0.58 of the signal.
 * **HEIF has no DPI field**: DPI lives in EXIF; WIC honours it, some third-party apps do not.

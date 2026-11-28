@@ -183,13 +183,28 @@ base_headroom  N/D       alternate_headroom  N/D
 
 Android Ultra HDR 1.1 同时写 XMP 和 ISO，读取端优先 ISO、缺失时回退 XMP[\[3\]](#r3)。本项目两者都写：主图放 4 字节 ISO stub（表示"元数据在增益图那边"），增益图放完整的 141 字节 ISO 段；XMP 仍写单通道 `GainMapMax`（取三通道最大值），让只认 XMP 的旧解码器也能拿到一个合理的整体增益。代价是旧解码器会忽略通道差异——这是兼容性回退，不是目标行为。
 
-### 6.3 HEIF / AVIF
+### 6.3 HEIF / AVIF：为什么这两家不加增益图
 
-HEIF 系容器用 `tmap`（tone map）derived item 或厂商私有 box 承载增益图。AVIF 规范定义了 `tmap` 的用法，但**本项目没有实现 tmap**：HEIC/AVIF 输出的是"直接编码成 PQ 的 HDR 图"，不带 SDR 基图。所以这两种格式没有"老设备自动回退"的能力，SDR 回退由查看器自己做 tone mapping。
+HEIF 系容器用 `tmap`（tone map）派生项承载增益图：一个 `tmap` item 用 `dimg` 引用"基图 + 增益图"两张图，item 数据里放 ISO 21496-1 的元数据，再配 `altr` 实体组让读取端在"派生 HDR / 基图"之间选[\[2\]](#r2)。AVIF 规范也把 `tmap` 列为可选项。
 
-这是有意的取舍：HEIC/AVIF 的 HDR 图更简单、体积更小，但兼容性不如 Ultra HDR。要"一份文件同时喂饱新老设备"，JPEG + Ultra HDR 是唯一稳妥的选择。
+**本项目有意不实现 `tmap`**，原因是它和"质量优先"直接冲突：
 
-补一句横向对照：PNG 第三版也定义了 `cICP`、`mDCV`、`cLLI` 这些 HDR 相关 chunk，但同样没有增益图机制[\[5\]](#r5)——它靠的是"整张图直接写 PQ"，而不是"基图 + 增益"。所以本项目对 PNG 的处理和 HEIC/AVIF 一样：直接编码 HDR。
+| 方案           | 主图          | HDR 精度            | 老设备回退               |
+| ------------ | ----------- | ----------------- | ------------------- |
+| `tmap`（标准做法） | 8bit SDR    | 8bit 基图 × 8bit 增益 | 有，显示 SDR 基图         |
+| 本项目现状        | 10/12bit PQ | 原生 10/12bit       | 无，靠查看器 tone mapping |
+
+`tmap` 要求基图是 SDR 8bit，HDR 由"8bit 基图 + 8bit 增益图"重建——高光渐变只有 8bit 基图的精度，还叠一层 8bit 增益量化。而 HEIC/AVIF 本来就能直接存 12bit PQ，把主图降成 8bit 是纯粹的画质倒退。所以在"兼容"和"精度"之间，HEIC/AVIF 选了精度；要"一份文件同时喂饱新老设备"，用 JPEG + Ultra HDR。
+
+补一句横向对照：PNG 第三版定义了 `cICP`、`mDCV`、`cLLI` 这些 HDR 相关 chunk，但没有增益图机制[\[5\]](#r5)；JXL 也没有对应的标准 box。它们靠"整张图直接写 PQ"的路线，本项目因此同样不加增益图。
+
+| 格式      | 增益图                      | 依据            |
+| ------- | ------------------------ | ------------- |
+| JPEG    | ✅ XMP + ISO 21496-1 APP2 | Ultra HDR 1.1 |
+| HEIC    | ❌（`tmap` 可用但不用）          | 保 12bit PQ    |
+| AVIF    | ❌（同上）                    | 保 12bit PQ    |
+| PNG     | ❌ 标准无此机制                 | PNG 3rd       |
+| JPEG XL | ❌ 标准无此机制                 | ISO 18181     |
 
 ## 7. 本项目的增益图怎么算
 
@@ -268,7 +283,7 @@ pass 2: code_c = clamp(expo_c / expo_max_c, 0, 1) × 255 + dither
 | JPEG 重建 vs PNG 母版   | 中位误差 1.3%，p95 4.2%       |
 | 六格式总耗时              | 4.5 s（4 路并行 + GPU）       |
 
-体积：Ultra HDR 0.87 MB、PNG16 3.92 MB、HEIC10/12 0.36 MB、AVIF 1.73 MB、JXL24 5.62 MB。
+体积：Ultra HDR 0.87 MB、PNG16 3.92 MB、HEIC10/12 0.40 MB、AVIF 1.73 MB、JXL24 5.62 MB。
 
 "没动"只占一半，是因为这张样图本身是发光场景（水光、气泡、角色轮廓都在发光）；普通日景插画通常在 70% 以上。
 

@@ -7,12 +7,14 @@ HEIF 无 DPI 字段，只能借 EXIF 282/283/296。
 from __future__ import annotations
 
 import io
+import threading
 
 import numpy as np
 from PIL import Image
 import pillow_heif as ph
 
 SDR_WHITE_NITS = 203.0        # 本管线的 SDR 白参考亮度
+_LOCK = threading.Lock()      # SAVE_HDR_TO_12_BIT 是进程级全局量
 
 
 def exif_with_dpi(dpi: float) -> bytes:
@@ -30,7 +32,6 @@ def encode(q16: np.ndarray, transfer: str = "PQ", bits: int = 10,
     if bits not in (10, 12):
         raise ValueError(f"HEIC 只支持 10/12bit，收到 {bits}")
     h, w, _ = q16.shape
-    ph.options.SAVE_HDR_TO_12_BIT = (bits == 12)
     kwargs = dict(
         quality=quality,
         color_primaries=ph.HeifColorPrimaries.ITU_R_BT_2020_2_AND_2100_0,
@@ -38,11 +39,14 @@ def encode(q16: np.ndarray, transfer: str = "PQ", bits: int = 10,
                                   if transfer == "HLG"
                                   else ph.HeifTransferCharacteristics.ITU_R_BT_2100_0_PQ),
         matrix_coefficients=ph.HeifMatrixCoefficients.ITU_R_BT_2020_2_NON_CONSTANT_LUMINANCE,
+        enc_params={"chroma": "444"},
     )
     if dpi:
         kwargs["exif"] = exif_with_dpi(dpi)
     buf = io.BytesIO()
-    ph.encode("RGB;16", (w, h), np.ascontiguousarray(q16).tobytes(), buf, **kwargs)
+    with _LOCK:
+        ph.options.SAVE_HDR_TO_12_BIT = (bits == 12)
+        ph.encode("RGB;16", (w, h), np.ascontiguousarray(q16).tobytes(), buf, **kwargs)
     return buf.getvalue()
 
 
