@@ -37,6 +37,15 @@ class Scene:
     rays: np.ndarray = field(default_factory=lambda: np.zeros((0, 0,), np.float32))
     stats: dict = field(default_factory=dict)
 
+    def release(self) -> None:
+        """判据算完后丢掉全分辨率中间场（70MP 时每张约 280 MB）。"""
+        self.y = None
+        self.irradiance = None
+        self.ao = None
+        self.depth = None
+        self.sources = None
+        self.rays = None
+
 
 def _downsample(y: np.ndarray, max_side: int = 640) -> tuple[np.ndarray, int]:
     """按整数倍块平均降采样（块平均 = 抗锯齿，比抽点稳）。"""

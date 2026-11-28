@@ -159,9 +159,28 @@ def test_jxl_24bit(tmp_path: Path) -> None:
     assert not any("Exif DPI" in w for w in rep.warnings), rep.warnings
 
 
+def test_avif_12bit_roundtrip_fidelity() -> None:
+    """AVIF 链路除 RGB↔YUV 转换外应无损：12bit 码值差不超过 2 个 LSB。"""
+    h, w = 96, 128
+    ramp = (np.linspace(0.0, 1.0, w, dtype=np.float32) ** 1.6 * 65535.0).astype(np.uint16)
+    q16 = np.repeat(np.repeat(ramp[None, :], h, 0)[..., None], 3, axis=2).copy()
+    q16[20:40, 30:60] = np.array([65535, 20000, 5000], np.uint16)
+    try:
+        blob, bits = avif.encode(q16, quality=100)
+    except RuntimeError as exc:      # 没有 libaom 封装时跳过，不当失败
+        pytest.skip(f"AVIF 编码器不可用：{exc}")
+    if bits != 12:
+        pytest.skip(f"本机回退到 {bits}bit，无法验证 12bit 精度")
+    dec = avif.decode(blob)
+    assert dec.shape == q16.shape
+    diff = np.abs((dec.astype(np.int32) >> 4) - (q16.astype(np.int32) >> 4))
+    assert int(diff.max()) <= 2, int(diff.max())
+
+
 def main() -> int:
     test_pq_roundtrip()
     test_adaptive_params()
+    test_avif_12bit_roundtrip_fidelity()
     with tempfile.TemporaryDirectory() as tmp:
         test_build_all_formats(Path(tmp))
         test_quality_control(Path(tmp))

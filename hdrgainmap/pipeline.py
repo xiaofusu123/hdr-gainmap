@@ -112,7 +112,10 @@ def _hdr_code(rgb: np.ndarray, emis: np.ndarray, gmax: float, weights: np.ndarra
               *, tile_rows: int = 2048, use_gpu: bool = False) -> tuple[np.ndarray, float]:
     """BT.709 线性光 → BT.2020 PQ 的 uint16 码值；GPU 可用时整张一次算完。"""
     if use_gpu and gpu.available():
-        return gpu.encode_pq(rgb, emis, gmax, weights)
+        try:
+            return gpu.encode_pq(rgb, emis, gmax, weights)
+        except Exception as exc:                     # noqa: BLE001  显存不足等
+            gpu.disable(exc)
     h = rgb.shape[0]
     out = np.empty(rgb.shape, dtype=np.uint16)
     peak = 0.0
@@ -122,6 +125,29 @@ def _hdr_code(rgb: np.ndarray, emis: np.ndarray, gmax: float, weights: np.ndarra
         peak = max(peak, band_peak)
         out[y0:y1] = np.clip(np.round(code * 65535.0), 0, 65535).astype(np.uint16)
     return out, peak
+
+
+def _gain_metrics(emis: np.ndarray, gmax: float, lift: float,
+                  *, tile_rows: int = 2048) -> dict:
+    """按带统计增益，避免为几个数字再留一张全幅 f32。"""
+    h, w = emis.shape
+    total = 0.0
+    vmax = 0.0
+    untouched = 0
+    gt2x = 0
+    for y0 in range(0, h, tile_rows):
+        band = gainmap.gain_of(emis[y0:min(h, y0 + tile_rows)], gmax, lift)
+        total += float(band.sum(dtype=np.float64))
+        vmax = max(vmax, float(band.max()))
+        untouched += int(np.count_nonzero(band < 1.02))
+        gt2x += int(np.count_nonzero(band > 2.0))
+    n = max(h * w, 1)
+    return {
+        "gain_mean": total / n,
+        "gain_max": vmax,
+        "untouched_pct": 100.0 * untouched / n,
+        "gt2x_pct": 100.0 * gt2x / n,
+    }
 
 
 def _write_pfm(rgb: np.ndarray, emis: np.ndarray, gmax: float, weights: np.ndarray,
@@ -214,14 +240,22 @@ def build(src: str | Path, outdir: str | Path, formats: tuple[str, ...] = FORMAT
         cfg["gmax"] = round(cfg["gmax"] / gainmap.PEAK_SCALE * float(peak_scale), 3)
     on_gpu_field = use_gpu and gpufield.available()
     if on_gpu_field:
-        emis = gpufield.emissive(y, cfg, scene.irradiance, scene.ao)[1]
-        emis = gpufield.finalize(emis)
-    else:
+        try:
+            emis = gpufield.emissive(y, cfg, scene.irradiance, scene.ao)[1]
+            emis = gpufield.finalize(emis)
+        except Exception as exc:                     # noqa: BLE001  显存不足等
+            # 大图在 8GB 卡上仍可能 OOM：降级到 CPU，而不是整张图失败
+            notify(f"GPU 光场失败，改用 CPU：{exc}")
+            gpufield.disable(exc)
+            on_gpu_field = False
+    if not on_gpu_field:
         _, emis = gainmap.emissive(rgb, cfg, y=y, scene=scene)
         emis = gainmap.finalize(emis)
     del y
-    gain = gainmap.gain_of(emis, cfg["gmax"], cfg["lift"])
     w_light = gainmap.channel_weights(rgb, scene=scene)
+    # 全分辨率光场（y/irradiance/ao/depth）只有判据用；70MP 时四张浮点图约 1.1 GB
+    scene.release()
+    stats = _gain_metrics(emis, cfg["gmax"], cfg["lift"], tile_rows=tile_rows)
     t0 = mark("gain", t0)
 
     # 2) 重建 HDR 线性光并编码。PNG/HEIC/AVIF 三份产物逐像素来自同一份 q16。
@@ -238,10 +272,10 @@ def build(src: str | Path, outdir: str | Path, formats: tuple[str, ...] = FORMAT
         "files": {},
         "errors": {},
         "stats": {
-            "gain_mean": float(gain.mean()),
-            "gain_max": float(gain.max()),
-            "untouched_pct": float(100 * (gain < 1.02).mean()),
-            "gt2x_pct": float(100 * (gain > 2.0).mean()),
+            "gain_mean": float(stats["gain_mean"]),
+            "gain_max": float(stats["gain_max"]),
+            "untouched_pct": float(stats["untouched_pct"]),
+            "gt2x_pct": float(stats["gt2x_pct"]),
             "peak_nits": float(peak_nits),
         },
         "timings": timings,
@@ -254,9 +288,10 @@ def build(src: str | Path, outdir: str | Path, formats: tuple[str, ...] = FORMAT
     if debug:
         # 发光权重是中间场，最终增益才是编码进增益图的数据，两者分开落盘。
         Image.fromarray((emis * 255.0).astype(np.uint8)).save(outdir / f"{stem}_emis.png")
+        gain = gainmap.gain_of(emis, cfg["gmax"], cfg["lift"])
         gmax_debug = float(np.log2(max(float(gain.max()), 1.0)))
         _save_gain_debug(gain, outdir / f"{stem}_gainmap.png", gmax_debug)
-    del gain
+        del gain
     lock = threading.Lock()
 
     def fail(key: str, exc: Exception) -> None:

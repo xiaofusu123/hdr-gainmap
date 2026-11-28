@@ -126,6 +126,17 @@ AVIF 规范支持 `tmap`（tone map derived image item），可以像 JPEG Ultra
 
 AVIF 的定位由此很清楚：**比 PNG/JXL 小得多，比 HEIC 大但色度更好、跨平台更好。**
 
+### 5.1 保真度实测
+
+`quality=100` 对应 `crf 0`。用 12bit `yuv444p12le` 合成图逐样本比较过：
+
+* `-crf 0` 与 `-aom-params lossless=1` 的结果在 YUV 域逐样本相同（最大差 0），也就是说编码器本身已经无损；本项目的 AVIF 在 `-q 100` 时不再有量化损失。
+* 剩下的误差来自一次 RGB↔YUV 往返：16bit 码值往返最大差 28–30（约 0.05%），折算到 12bit 不超过 2 个码值。因此 AVIF 解码结果不应与 PNG16 期望"逐位相同"。
+* full-range 走不通：ffmpeg 的 libaom 封装会忽略 `-color_range pc`，码流仍按 limited 编码；只把容器里的 `full_range` 改成 1，解码会整体偏约 178 个 16bit 码值。`-aom-params matrix-coefficients=0` / `color-range=1` 会被 ffmpeg 判为非法参数。
+* GBR identity（`-pix_fmt gbrp12le`、matrix=0）可以让 12bit 平面逐位无损，但 2048×1331 样张体积 9.04MB 对 5.96MB（+52%），编码 2.58s 对 2.00s，还要额外声明 identity 矩阵，本项目不采用。
+
+`tests/test_roundtrip.py::test_avif_12bit_roundtrip_fidelity` 把"12bit 往返 ≤2"固化成回归测试；没有 libaom 时自动跳过。
+
 ## 6. 常见错误清单
 
 1. **nclx matrix 写 0 或 6。** AVIF 是 YCbCr，必须 9。

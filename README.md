@@ -406,6 +406,7 @@ python tests/test_roundtrip.py  # 也可以直接跑脚本
 * **AVIF 是普通 HDR AVIF**，不是带增益图的 tmap 封装；SDR 回退同样交给查看器。
 * **24bit JXL 的查看器支持有限**：Chrome/Firefox 新版可解码，Windows 照片与资源管理器未必认 24bit；DPI 在容器 `Exif` box 里，只有读 Exif 的工具才显示。
 * **GPU 覆盖逐像素与全分辨率模糊**：PQ 编码、增益系数、`emissive` 的盒滤波/导向滤波都在显卡上（6.2MP 时 gain 7.8s → 1.8s、PQ 4.0s → 0.12s），8bit 增益图逐字节相同、16bit 码值最多差 1 个 LSB；`light.analyze`（多尺度模糊 + 光线步进，长边固定 640px）仍在 CPU。6.2MP 全流程 38.0s → 23.5s，此时 AVIF 12bit 4:4:4 的约 20s 成为主要成本。
+* **显存不足会自己降级**：缓冲池按字节复用，默认上限 1GB（环境变量 `HDRGAINMAP_GPU_POOL_MB`）；阶段之间立即回收，超大图的逐元素管线用二维 dispatch；分配失败时自动退回 CPU 重算并提示一次。12960×5420 在 8GB 显存上 `--gpu auto` 可以跑完。
 
 ## 技术文档
 

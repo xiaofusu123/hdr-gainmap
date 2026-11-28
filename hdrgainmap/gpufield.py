@@ -6,6 +6,7 @@ Hillis–Steele + 段偏移，再按窗口差分；垂直方向先转置，复�
 from __future__ import annotations
 
 import contextlib
+import os
 import threading
 
 import numpy as np
@@ -17,6 +18,8 @@ _LOCK = threading.Lock()
 _STATE = None                    # {device, pipes, pool} 或 False
 _ENC = []                        # 批量模式下的命令编码器栈
 _DEFER = []                      # 批次内暂不回收的缓冲
+_DISABLED: str | None = None     # 首次失败的原因：之后直接走 CPU，避免反复 OOM
+_POOL_LIMIT = max(0, int(os.environ.get("HDRGAINMAP_GPU_POOL_MB", "1024"))) << 20
 
 _COMMON = f"""
 const WG: u32 = {_WG}u;
@@ -151,7 +154,8 @@ fn sstep(lo: f32, hi: f32, x: f32) -> f32 {
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+    // x 单维上限 65535 组：按 65535*WG 一行铺开，大图（>16.7MP）才不会越限
+    let i = gid.x + gid.y * 65535u * WG;
     if (i >= arrayLength(&out)) { return; }
     let m = i32(U.mode);
     var v = a[i] * b[i];
@@ -222,6 +226,8 @@ def _init():
 
 
 def available() -> bool:
+    if _DISABLED is not None:
+        return False
     if not gpu.available():
         return False
     try:
@@ -229,6 +235,28 @@ def available() -> bool:
         return True
     except Exception:                              # noqa: BLE001
         return False
+
+
+def disabled() -> str | None:
+    """已降级的原因；None 表示 GPU 光场仍可用。"""
+    return _DISABLED
+
+
+def disable(exc: BaseException) -> None:
+    """像素级失败后永久降级到 CPU：同尺寸再试一次通常还是 OOM。"""
+    global _DISABLED
+    _DISABLED = f"{type(exc).__name__}: {exc}".strip()
+    try:
+        _release_pool()
+    except Exception:                              # noqa: BLE001
+        pass
+
+
+def _release_pool() -> None:
+    st = _STATE
+    if isinstance(st, dict):
+        st["pool"].clear()
+        st.setdefault("keep", []).clear()
 
 
 def _enc():
@@ -252,21 +280,53 @@ def batch():
     try:
         yield
     finally:
-        enc = _ENC.pop()           # _sync 可能换过编码器，取最新的
-        st["device"].queue.submit([enc.finish()])
-        while _DEFER:
-            buf = _DEFER.pop()
-            st["pool"].setdefault(buf.size, []).append(buf)
+        enc = _ENC.pop() if _ENC else None   # _sync 可能换过编码器，取最新的
+        if enc is not None:
+            try:
+                st["device"].queue.submit([enc.finish()])
+            except Exception:                  # noqa: BLE001  错误已在上层抛出
+                pass
+        _flush_defer(st)
+
+
+def _flush_defer(st) -> None:
+    """提交之后才能安全复用：把批次内归还的缓冲放回池。"""
+    while _DEFER:
+        buf = _DEFER.pop()
+        st["pool"].setdefault(buf.size, []).append(buf)
 
 
 def _sync():
-    """回读之前先把在途命令提交掉，再开一个新的批。"""
+    """回读之前先把在途命令提交掉，再开一个新的批。
+
+    顺带把已归还的缓冲放回池——否则整条管线几十张全幅缓冲会一直
+    驻留到 ``batch()`` 结束，大图在 8GB 卡上必然 OOM。
+    """
     if not _ENC:
         return
     st = _init()
     enc = _ENC.pop()
     st["device"].queue.submit([enc.finish()])
+    _flush_defer(st)
     _ENC.append(st["device"].create_command_encoder())
+
+
+def trim_pool(budget: int | None = None) -> None:
+    """把空闲缓冲压到预算内（默认 HDRGAINMAP_GPU_POOL_MB=1024）。"""
+    st = _STATE
+    if not isinstance(st, dict):
+        return
+    limit = _POOL_LIMIT if budget is None else max(0, int(budget))
+    pool = st["pool"]
+    for size in [k for k, v in pool.items() if not v]:
+        del pool[size]
+    total = sum(size * len(bufs) for size, bufs in pool.items())
+    while total > limit and pool:
+        size = max(pool, key=lambda k: k * len(pool[k]))
+        buf = pool[size].pop()
+        if not pool[size]:
+            del pool[size]
+        total -= buf.size
 
 
 def _buf(nbytes):
@@ -394,7 +454,11 @@ def _elem(mode, a, b=None, c=None, d=None, e=None, *, e0=0.0, e1=1.0,
     cp = enc.begin_compute_pass()
     cp.set_bind_group(0, bg)
     cp.set_pipeline(pipes["elem"])
-    cp.dispatch_workgroups((n + 255) // 256)
+    # 单维最多 65535 组，按 65535*256 个元素一行分给 y 维
+    groups = (n + 255) // 256
+    gx = min(groups, 65535)
+    gy = (groups + gx - 1) // gx
+    cp.dispatch_workgroups(gx, gy)
     cp.end()
     _flush(enc, own)
 
@@ -406,12 +470,16 @@ def _box_buf(src, w, h, r):
     if r < 1:
         return src
     hz = _box_h(src, w, h, r)
-    t = _transpose(hz, w, h)              # (w, h)：原 y 方向变成行方向
-    vz = _box_h(t, h, w, r)
-    back = _transpose(vz, h, w)           # (h, w)
+    _sync()                       # 提交并回收 pfx/tot/off，峰值只留 src+hz
+    t = _transpose(hz, w, h)
     _put(hz)
+    _sync()
+    vz = _box_h(t, h, w, r)
     _put(t)
+    _sync()
+    back = _transpose(vz, h, w)
     _put(vz)
+    _sync()
     return back
 
 
@@ -434,16 +502,31 @@ def _guided_buf(guide, src, w, h, r, eps=1e-3):
     mean_p = _box_buf(src, w, h, r)
     di = _elem(0, guide, mean_i, w0=1.0, w1=-1.0)
     dp = _elem(0, src, mean_p, w0=1.0, w1=-1.0)
-    var = _box_buf(_elem(6, di, di), w, h, r)
-    cov = _box_buf(_elem(6, di, dp), w, h, r)
+    sq = _elem(6, di, di)
+    var = _box_buf(sq, w, h, r)
+    _put(sq)
+    crs = _elem(6, di, dp)
+    cov = _box_buf(crs, w, h, r)
+    _put(crs)
+    _put(di)
+    _put(dp)
+    _sync()
     ca = _elem(4, cov, var, w0=eps)
+    _put(cov)
+    _put(var)
     cb = _elem(8, mean_p, ca, mean_i)
+    _put(mean_p)
+    _put(mean_i)
+    _sync()
     bb = _box_buf(cb, w, h, r)
+    _put(cb)
     ba = _box_buf(ca, w, h, r)
+    _put(ca)
     t = _elem(6, ba, guide)
+    _put(ba)
     out = _elem(0, t, bb, w0=1.0, w1=1.0)
-    for buf in (mean_i, mean_p, di, dp, var, cov, ca, cb, ba, bb, t):
-        _put(buf)
+    _put(bb)
+    _put(t)
     return out
 
 

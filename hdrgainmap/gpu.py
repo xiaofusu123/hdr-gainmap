@@ -15,6 +15,7 @@ from . import lut
 _CHUNK_PX = 4_000_000          # 每块像素上限：rgb 48MB + out 48MB，留足显存
 _BACKEND = None                # 缓存 (device, pipelines, info) 或 False
 _PROBE: dict | None = None
+_DISABLED: str | None = None   # 运行期失败（OOM 等）：之后直接走 CPU
 
 _COMMON = f"""
 // N_* 是步长，L_* 是结点数；索引上限用 L-2，与 CPU 的 _sample 一致
@@ -308,6 +309,8 @@ def expo(rgb: np.ndarray, emis: np.ndarray, gmax: float,
 
 def available() -> bool:
     """能否真正跑一条管线（结果缓存）。"""
+    if _DISABLED is not None:
+        return False
     if os.environ.get("HDRGAINMAP_GPU", "").lower() in {"0", "off", "none", "false"}:
         return False
     try:
@@ -315,3 +318,14 @@ def available() -> bool:
         return True
     except Exception:                              # noqa: BLE001
         return False
+
+
+def disabled() -> str | None:
+    """运行期被降级的原因；None 表示 GPU 仍可用。"""
+    return _DISABLED
+
+
+def disable(exc: BaseException) -> None:
+    """一次失败后不再尝试显卡，避免同尺寸反复 OOM。"""
+    global _DISABLED
+    _DISABLED = f"{type(exc).__name__}: {exc}".strip()
